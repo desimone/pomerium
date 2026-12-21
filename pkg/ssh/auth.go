@@ -76,6 +76,10 @@ type AuthRequest struct {
 	AccessRequestApproved bool
 }
 
+type SessionResolver func(ctx context.Context, sessionBindingID string) (*session.SessionBinding, *session.Session, error)
+
+type SessionDeleter func(ctx context.Context, sessionID string) error
+
 type Auth struct {
 	evaluator        Evaluator
 	currentConfig    *atomic.Pointer[config.Config]
@@ -84,11 +88,15 @@ type Auth struct {
 	codeIssuer       code.Issuer
 	codeMetrics      *code.Metrics
 	accessRequestMgr *StreamAccessRequestManager
+	sessionResolver  SessionResolver
+	sessionDeleter   SessionDeleter
 }
 
 type Options struct {
-	meter  metric.Meter
-	tracer oteltrace.Tracer
+	meter           metric.Meter
+	tracer          oteltrace.Tracer
+	sessionResolver SessionResolver
+	sessionDeleter  SessionDeleter
 }
 
 func (o *Options) Apply(opts ...Option) {
@@ -111,6 +119,18 @@ func WithTracer(t oteltrace.Tracer) Option {
 	}
 }
 
+func WithSessionResolver(fn SessionResolver) Option {
+	return func(o *Options) {
+		o.sessionResolver = fn
+	}
+}
+
+func WithSessionDeleter(fn SessionDeleter) Option {
+	return func(o *Options) {
+		o.sessionDeleter = fn
+	}
+}
+
 func NewAuth(
 	evaluator Evaluator,
 	currentConfig *atomic.Pointer[config.Config],
@@ -130,13 +150,15 @@ func NewAuth(
 	}
 
 	return &Auth{
-		evaluator,
-		currentConfig,
-		tracerProvider,
-		options.tracer,
-		codeIssuer,
-		metrics,
-		accessRequestMgr,
+		evaluator:        evaluator,
+		currentConfig:    currentConfig,
+		tracerProvider:   tracerProvider,
+		tracer:           options.tracer,
+		codeIssuer:       codeIssuer,
+		codeMetrics:      metrics,
+		accessRequestMgr: accessRequestMgr,
+		sessionResolver:  options.sessionResolver,
+		sessionDeleter:   options.sessionDeleter,
 	}
 }
 
@@ -557,6 +579,9 @@ func (a *Auth) handleTwoPersonApproval(
 ) (AccessRequestReply, error) {
 	ctx, span := a.tracer.Start(ctx, "authorize.ssh.handleTwoPersonApproval")
 	defer span.End()
+	if a.accessRequestMgr == nil {
+		return AccessRequestReply{}, status.Error(codes.Unimplemented, "SSH two-person approval is not enabled in databroker_storage_type=none mode")
+	}
 
 	ctx, ca := context.WithTimeout(ctx, timeout)
 	defer ca()
@@ -594,6 +619,9 @@ func (a *Auth) handleLogin(
 ) (*session.SessionBinding, string /*sessionBindingID*/, error) {
 	ctx, span := a.tracer.Start(ctx, "authorize.ssh.handleLogin")
 	defer span.End()
+	if a.codeIssuer == nil {
+		return nil, "", status.Error(codes.Unimplemented, "interactive SSH browser code login is not enabled in databroker_storage_type=none mode")
+	}
 
 	if cfg.Options.UseStatelessAuthenticateFlow() {
 		return nil, "", status.Error(codes.FailedPrecondition, "ssh login is not currently enabled")
@@ -775,6 +803,11 @@ func (a *Auth) EvaluateDelayed(ctx context.Context, streamInfo StreamInfo, authI
 	if !authInfoHasSession(authInfo) {
 		panic("bug: EvaluateDelayed called with missing session info")
 	}
+	if streamInfo.InitialAuthComplete && a.sessionResolver != nil {
+		if _, _, err := a.resolveSession(ctx, authInfo.GetSessionBindingId()); err != nil {
+			return err
+		}
+	}
 	res, err := a.evaluator.EvaluateSSH(ctx, streamInfo.StreamID, AuthRequest{
 		Username:              user.Username(),
 		Hostname:              user.Hostname(),
@@ -915,25 +948,32 @@ func (a *Auth) DeleteSession(ctx context.Context, _ StreamInfo, authInfo StreamA
 	if err != nil {
 		return err
 	}
+	var sessionErr error
 	toInvalidate := []*databroker.Record{}
-	sessionErr := session.Delete(ctx, a.evaluator.GetDataBrokerServiceClient(), binding.SessionId)
-	a.evaluator.InvalidateCacheForRecords(
-		ctx,
-		&databroker.Record{
+	if a.sessionDeleter != nil {
+		sessionErr = a.sessionDeleter(ctx, binding.SessionId)
+	} else {
+		sessionErr = session.Delete(ctx, a.evaluator.GetDataBrokerServiceClient(), binding.SessionId)
+		a.evaluator.InvalidateCacheForRecords(
+			ctx,
+			&databroker.Record{
+				Type: "type.googleapis.com/session.Session",
+				Id:   binding.SessionId,
+			},
+		)
+		toInvalidate = append(toInvalidate, &databroker.Record{
 			Type: "type.googleapis.com/session.Session",
 			Id:   binding.SessionId,
-		},
-	)
-	toInvalidate = append(toInvalidate, &databroker.Record{
-		Type: "type.googleapis.com/session.Session",
-		Id:   binding.SessionId,
-	})
+		})
+	}
 
 	bindingRecs, bindingErr := a.codeIssuer.RevokeSessionBindingBySession(ctx, binding.SessionId)
 	if bindingErr == nil && len(bindingRecs) > 0 {
 		toInvalidate = append(toInvalidate, bindingRecs...)
 	}
-	a.evaluator.InvalidateCacheForRecords(ctx, toInvalidate...)
+	if len(toInvalidate) > 0 {
+		a.evaluator.InvalidateCacheForRecords(ctx, toInvalidate...)
+	}
 	return errors.Join(sessionErr, bindingErr)
 }
 
@@ -984,6 +1024,9 @@ var _ AuthInterface = (*Auth)(nil)
 var errInvalidFingerprint = errors.New("invalid public key fingerprint")
 
 func (a *Auth) resolveSession(ctx context.Context, sessionBindingID string) (*session.SessionBinding, *session.Session, error) {
+	if a.sessionResolver != nil {
+		return a.sessionResolver(ctx, sessionBindingID)
+	}
 	resp, err := a.evaluator.GetDataBrokerServiceClient().Get(ctx, &databroker.GetRequest{
 		Type: "type.googleapis.com/session.SessionBinding",
 		Id:   sessionBindingID,

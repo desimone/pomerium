@@ -37,6 +37,14 @@ func (p *Proxy) SignOut(w http.ResponseWriter, r *http.Request) error {
 		q.Set(urlutil.QueryRedirectURI, redirectURL.String())
 	}
 
+	if p.sessions != nil {
+		if h, herr := state.sessionStore.ReadSessionHandle(r); herr == nil && h != nil {
+			if _, rerr := p.sessions.Revoke(r.Context(), h); rerr != nil {
+				return httputil.NewError(http.StatusServiceUnavailable, rerr)
+			}
+		}
+	}
+
 	state.sessionStore.ClearSessionHandle(w)
 	return p.redirectToAuthenticate(w, r, authenticateDashboardRedirect{
 		subPath: endpoints.SubPathSignOut,

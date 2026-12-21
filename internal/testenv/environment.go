@@ -47,6 +47,7 @@ import (
 	"github.com/pomerium/pomerium/config/otelconfig"
 	databroker_service "github.com/pomerium/pomerium/databroker"
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/testenv/envutil"
 	"github.com/pomerium/pomerium/internal/testenv/values"
 	"github.com/pomerium/pomerium/internal/version"
@@ -55,6 +56,7 @@ import (
 	"github.com/pomerium/pomerium/pkg/envoy"
 	"github.com/pomerium/pomerium/pkg/grpc"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
+	"github.com/pomerium/pomerium/pkg/grpc/user"
 	"github.com/pomerium/pomerium/pkg/health"
 	"github.com/pomerium/pomerium/pkg/identity/manager"
 	"github.com/pomerium/pomerium/pkg/logfields"
@@ -109,6 +111,9 @@ type Environment interface {
 	CookieSecret() []byte
 
 	NewDataBrokerServiceClient() databroker.DataBrokerServiceClient
+	StateStorageDSN() string
+	PutServiceAccount(ctx context.Context, sa *user.ServiceAccount) error
+	ReloadConfig(m Modifier)
 
 	// Add adds the given [Modifier] to the environment. All modifiers will be
 	// invoked upon calling Start() to apply individual modifications to the
@@ -684,7 +689,34 @@ func (e *environment) Start() {
 	cfg.Options.CertFile = filepath.Join(e.tempDir, "certs", "trusted.pem")
 	cfg.Options.KeyFile = filepath.Join(e.tempDir, "certs", "trusted-key.pem")
 	cfg.Options.AuthenticateURLString = e.AuthenticateURL().Value()
-	cfg.Options.DataBroker.StorageType = "memory"
+	if os.Getenv("POMERIUM_TESTENV_STATECAS") == "1" {
+		cfg.Options.DataBroker.StorageType = config.StorageNoneName
+		cfg.Options.StateStorageDSN = "file://" + filepath.Join(e.tempDir, "state.sqlite")
+		bootStore, berr := statecas.Open(e.Context(), cfg.Options.StateStorageDSN, statecas.OpenOptions{
+			EncryptionKey: e.sharedSecret[:],
+		})
+		if berr != nil {
+			e.t.Fatalf("open statecas store: %v", berr)
+		}
+		bootRev := statecas.NewRevocationList(bootStore, time.Second, 30*time.Second, true)
+		if berr := bootRev.Bootstrap(e.Context()); berr != nil {
+			_ = bootStore.Close()
+			e.t.Fatalf("bootstrap statecas: %v", berr)
+		}
+		if berr := statecas.WriteDeploymentComplete(e.Context(), bootStore, statecas.DeploymentState{
+			Epoch:            bootRev.Epoch(),
+			RevocationShards: bootRev.ShardCount(),
+			PrimaryKeyID:     statecas.DeriveKeyID(e.sharedSecret[:]),
+			SourceIdentity:   "testenv",
+			Completed:        true,
+		}); berr != nil {
+			_ = bootStore.Close()
+			e.t.Fatalf("write statecas deployment state: %v", berr)
+		}
+		_ = bootStore.Close()
+	} else {
+		cfg.Options.DataBroker.StorageType = "memory"
+	}
 	cfg.Options.SharedKey = base64.StdEncoding.EncodeToString(e.sharedSecret[:])
 	cfg.Options.CookieSecret = base64.StdEncoding.EncodeToString(e.cookieSecret[:])
 	cfg.Options.AccessLogFields = []logfields.AccessLogField{
@@ -724,6 +756,11 @@ func (e *environment) Start() {
 				e.t.Errorf("invoking modifier resulted in an invalid configuration:\nadded by: %s\nerror: %s", mod.Caller, err)
 				return err
 			}
+		}
+		if cfg.Options.StateStorageDSN != "" &&
+			cfg.Options.SSHHostKeys == nil && cfg.Options.SSHHostKeyFiles == nil &&
+			cfg.Options.SSHUserCAKey == "" && cfg.Options.SSHUserCAKeyFile == "" {
+			cfg.Options.SSHAddr = ""
 		}
 
 		opts := []pomerium.Option{
@@ -1238,14 +1275,53 @@ func (src *configSource) OnConfigChange(_ context.Context, li config.ChangeListe
 	src.lis = append(src.lis, li)
 }
 
+// StateStorageDSN returns the configured statecas DSN when the test
+// environment runs with databroker_storage_type=none, or empty in legacy mode.
+func (e *environment) StateStorageDSN() string {
+	if e.src == nil {
+		return ""
+	}
+	return e.src.GetConfig().Options.StateStorageDSN
+}
+
+// PutServiceAccount writes a service account to the active state store
+// (statecas when enabled, otherwise the legacy DataBroker).
+func (e *environment) PutServiceAccount(ctx context.Context, sa *user.ServiceAccount) error {
+	if dsn := e.StateStorageDSN(); dsn != "" {
+		st, err := statecas.Open(ctx, dsn, statecas.OpenOptions{
+			EncryptionKey: e.sharedSecret[:],
+		})
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		saStore := &statecas.ServiceAccountStore{Store: st}
+		return saStore.Issue(ctx, sa)
+	}
+	_, err := user.PutServiceAccount(ctx, e.NewDataBrokerServiceClient(), sa)
+	return err
+}
+
+// ReloadConfig applies m to a clone of the running configuration and notifies
+// all config listeners (the same path triggered by a config file reload).
+func (e *environment) ReloadConfig(m Modifier) {
+	if e.src == nil {
+		panic("test bug: ReloadConfig called before Start")
+	}
+	e.src.ModifyConfig(e.Context(), m)
+}
+
 // ModifyConfig updates the current configuration by applying a [Modifier].
 func (src *configSource) ModifyConfig(ctx context.Context, m Modifier) {
 	src.mu.Lock()
-	defer src.mu.Unlock()
+	next := src.cfg.Clone()
+	m.Modify(next)
+	src.cfg = next
+	lis := append([]config.ChangeListener(nil), src.lis...)
+	src.mu.Unlock()
 
-	m.Modify(src.cfg)
-	for _, li := range src.lis {
-		li(ctx, src.cfg)
+	for _, li := range lis {
+		li(ctx, next)
 	}
 }
 

@@ -243,7 +243,7 @@ func (a *Authorize) deniedResponse(
 		r := getHTTPRequestFromCheckRequest(in)
 
 		// build the user info / debug endpoint
-		debugEndpoint, _ := a.userInfoEndpointURL(in) // if there's an error, we just wont display it
+		debugEndpoint, _ := a.userInfoEndpointURL(ctx, in) // if there's an error, we just wont display it
 
 		// run the request through our go error handler
 		httpErr := httputil.HTTPError{
@@ -251,7 +251,7 @@ func (a *Authorize) deniedResponse(
 			Err:             errors.New(reason),
 			DebugURL:        debugEndpoint,
 			RequestID:       requestid.FromContext(ctx),
-			BrandingOptions: a.currentConfig.Load().Options.BrandingOptions,
+			BrandingOptions: a.requestState(ctx).cfg.Options.BrandingOptions,
 		}
 		httpErr.ErrorResponse(ctx, w, r)
 
@@ -276,10 +276,10 @@ func (a *Authorize) requireLoginResponse(
 	in *envoy_service_auth_v3.CheckRequest,
 	request *evaluator.Request,
 ) (*envoy_service_auth_v3.CheckResponse, error) {
-	options := a.currentConfig.Load().Options
-	state := a.state.Load()
+	options := a.requestState(ctx).cfg.Options
+	state := a.requestState(ctx)
 
-	if !ShouldRedirect(a.currentConfig.Load(), in, request) {
+	if !ShouldRedirect(a.requestState(ctx).cfg, in, request) {
 		var headers http.Header
 		// MCP routes use the RFC 9110 §15.5.2 canonical reason phrase "Unauthorized"
 		// because the MCP SDK and Inspector client match this string to trigger the
@@ -333,8 +333,8 @@ func (a *Authorize) requireWebAuthnResponse(
 	request *evaluator.Request,
 	result *evaluator.Result,
 ) (*envoy_service_auth_v3.CheckResponse, error) {
-	opts := a.currentConfig.Load().Options
-	state := a.state.Load()
+	opts := a.requestState(ctx).cfg.Options
+	state := a.requestState(ctx)
 
 	// always assume https scheme
 	checkRequestURL := checkrequest.GetURL(in)
@@ -346,7 +346,7 @@ func (a *Authorize) requireWebAuthnResponse(
 		return a.okResponse(request, result), nil
 	}
 
-	if !ShouldRedirect(a.currentConfig.Load(), in, request) {
+	if !ShouldRedirect(a.requestState(ctx).cfg, in, request) {
 		return a.deniedResponse(ctx, in, http.StatusUnauthorized, "Unauthenticated", nil)
 	}
 
@@ -398,18 +398,33 @@ func mkHeader(k, v string) *envoy_config_core_v3.HeaderValueOption {
 func toEnvoyHeaders(headers http.Header) []*envoy_config_core_v3.HeaderValueOption {
 	envoyHeaders := make([]*envoy_config_core_v3.HeaderValueOption, 0, len(headers))
 	for k, vs := range maps.All(headers) {
+		if strings.EqualFold(k, "Set-Cookie") {
+			for _, v := range vs {
+				envoyHeaders = append(envoyHeaders, &envoy_config_core_v3.HeaderValueOption{
+					Header: &envoy_config_core_v3.HeaderValue{
+						Key:   k,
+						Value: v,
+					},
+					AppendAction: envoy_config_core_v3.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD,
+				})
+			}
+			continue
+		}
 		envoyHeaders = append(envoyHeaders, mkHeader(k, strings.Join(vs, ",")))
 	}
 	sort.Slice(envoyHeaders, func(i, j int) bool {
-		return envoyHeaders[i].GetHeader().GetKey() < envoyHeaders[j].GetHeader().GetKey()
+		if envoyHeaders[i].GetHeader().GetKey() != envoyHeaders[j].GetHeader().GetKey() {
+			return envoyHeaders[i].GetHeader().GetKey() < envoyHeaders[j].GetHeader().GetKey()
+		}
+		return envoyHeaders[i].GetHeader().GetValue() < envoyHeaders[j].GetHeader().GetValue()
 	})
 	return envoyHeaders
 }
 
 // userInfoEndpointURL returns the user info endpoint url which can be used to debug the user's
 // session that lives on the authenticate service.
-func (a *Authorize) userInfoEndpointURL(in *envoy_service_auth_v3.CheckRequest) (*url.URL, error) {
-	opts := a.currentConfig.Load().Options
+func (a *Authorize) userInfoEndpointURL(ctx context.Context, in *envoy_service_auth_v3.CheckRequest) (*url.URL, error) {
+	opts := a.requestState(ctx).cfg.Options
 	authenticateURL, err := opts.GetAuthenticateURL()
 	if err != nil {
 		return nil, err

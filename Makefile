@@ -86,6 +86,7 @@ build-debug: deps-build ## Builds binaries appropriate for debugging
 build-go: deps-build
 	@echo "==> $@"
 	@CGO_ENABLED=0 $(GO) build -tags "$(BUILDTAGS)" ${GO_LDFLAGS} -o $(BINDIR)/$(NAME) ./cmd/"$(NAME)"
+	@CGO_ENABLED=0 $(GO) build -tags "$(BUILDTAGS)" ${GO_LDFLAGS} -o $(BINDIR)/pomerium-migrate ./cmd/pomerium-migrate
 
 DEBUG_LOCAL_ENVOY_PATH ?=
 build-local: build-ui # Builds pomerium core with a local envoy build
@@ -111,6 +112,7 @@ docker: build-ui ## Builds the local root image through the release Dockerfile.
 		trap 'rm -rf "$$_temp_dir"' EXIT INT TERM; \
 		GOOS=linux $(MAKE) build-go; \
 		cp "$(BINDIR)/$(NAME)" "$$_temp_dir/pomerium"; \
+		cp "$(BINDIR)/pomerium-migrate" "$$_temp_dir/pomerium-migrate"; \
     cp -R licenses "$$_temp_dir/licenses"; \
 		docker build -t pomerium/pomerium:local -f .github/Dockerfile-release "$$_temp_dir"
 
@@ -122,6 +124,7 @@ docker-debug: build-ui ## Builds the local root debug image through the release 
 		trap 'rm -rf "$$_temp_dir"' EXIT INT TERM; \
 		GOOS=linux $(MAKE) build-go; \
 		cp "$(BINDIR)/$(NAME)" "$$_temp_dir/pomerium"; \
+		cp "$(BINDIR)/pomerium-migrate" "$$_temp_dir/pomerium-migrate"; \
     cp -R licenses "$$_temp_dir/licenses"; \
 		docker build -t pomerium/pomerium:debug-local -f .github/Dockerfile-release-debug "$$_temp_dir"
 

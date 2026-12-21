@@ -114,39 +114,19 @@ func (srv *Handler) ConnectGet(w http.ResponseWriter, r *http.Request) {
 			Bool("has_upstream_oauth2", info.UpstreamOAuth2 != nil).
 			Msg("mcp/connect: checking upstream token")
 
-		// Check existing upstream token
-		token, tokenErr := srv.storage.GetUpstreamMCPToken(ctx, userID, info.RouteID, info.UpstreamURL)
-		if tokenErr != nil && status.Code(tokenErr) != codes.NotFound {
-			log.Ctx(ctx).Error().Err(tokenErr).Msg("mcp/connect: failed to get upstream MCP token")
+		// Check existing upstream token (and silently refresh if expired).
+		token, tokenErr := srv.resolveUpstreamToken(ctx, userID, info)
+		if tokenErr != nil {
+			log.Ctx(ctx).Error().Err(tokenErr).Msg("mcp/connect: failed to resolve upstream MCP token")
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
-		if tokenErr == nil && token != nil && (token.ExpiresAt == nil || token.ExpiresAt.AsTime().After(time.Now())) {
+		if token != nil {
 			log.Ctx(ctx).Debug().
 				Str("redirect-url", redirectURL).
 				Msg("mcp/connect: valid upstream MCP token exists, redirecting to client")
 			http.Redirect(w, r, redirectURL, http.StatusFound)
 			return
-		}
-
-		if tokenErr == nil && token != nil {
-			refreshErr := srv.tryRefreshExpiredUpstreamToken(ctx, token, info)
-			switch {
-			case errors.Is(refreshErr, errUpstreamTokenCleared):
-				// Fall through to interactive re-auth.
-			case refreshErr != nil:
-				// The refresh site already logged the failure.
-				http.Error(w, "internal server error", http.StatusInternalServerError)
-				return
-			default:
-				log.Ctx(ctx).Info().
-					Str("user_id", userID).
-					Str("route_id", info.RouteID).
-					Str("redirect-url", redirectURL).
-					Msg("mcp/connect: refreshed expired upstream token, redirecting to client")
-				http.Redirect(w, r, redirectURL, http.StatusFound)
-				return
-			}
 		}
 
 		// Create AuthorizationRequest with InternalConnectClientID so the callback
@@ -393,20 +373,46 @@ type autoDiscoveryAuthParams struct {
 	Info      ServerHostInfo // route info with RouteID and UpstreamURL
 }
 
-// tryRefreshExpiredUpstreamToken attempts a silent OAuth2 refresh_token grant against the
-// upstream AS for an expired cached token. Errors are reported as in
-// refreshExpiredUpstreamMCPToken: errUpstreamTokenCleared means the caller should fall through
-// to interactive re-auth; any other error is transient and should be surfaced (typically as 500).
-func (srv *Handler) tryRefreshExpiredUpstreamToken(
+// resolveUpstreamToken returns a usable upstream OAuth token for (userID, info),
+// refreshing an expired token when possible. Returns (nil, nil) when no token is
+// stored or the token cannot be reused and the caller must run interactive OAuth.
+// Returns a non-nil error on temporary storage/refresh/revocation failures.
+func (srv *Handler) resolveUpstreamToken(
 	ctx context.Context,
-	token *oauth21proto.UpstreamMCPToken,
+	userID string,
 	info ServerHostInfo,
-) error {
-	_, err := refreshExpiredUpstreamMCPToken(
+) (*oauth21proto.UpstreamMCPToken, error) {
+	if srv.grantCoord != nil {
+		token, err := srv.grantCoord.ResolveToken(
+			ctx, userID, info.RouteID, info.UpstreamURL, info.ConfigClientSecret(), false,
+		)
+		if errors.Is(err, errUpstreamTokenCleared) {
+			return nil, nil
+		}
+		return token, err
+	}
+
+	token, err := srv.storage.GetUpstreamMCPToken(ctx, userID, info.RouteID, info.UpstreamURL)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if token == nil {
+		return nil, nil
+	}
+	if token.ExpiresAt == nil || token.ExpiresAt.AsTime().After(time.Now()) {
+		return token, nil
+	}
+	refreshed, err := refreshExpiredUpstreamMCPToken(
 		ctx, srv.storage, srv.httpClient, &srv.singleFlight,
 		token, info.ConfigClientSecret(),
 	)
-	return err
+	if errors.Is(err, errUpstreamTokenCleared) {
+		return nil, nil
+	}
+	return refreshed, err
 }
 
 // resolveAutoDiscoveryAuth checks for pending upstream auth or runs proactive PRM discovery

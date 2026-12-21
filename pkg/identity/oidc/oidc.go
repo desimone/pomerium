@@ -50,6 +50,9 @@ type Provider struct {
 	// https://openid.net/specs/openid-connect-frontchannel-1_0.html#RPInitiated
 	EndSessionURL string `json:"end_session_endpoint,omitempty"`
 
+	// TokenEndpointAuthMethodsSupported comes from the issuer's discovery document.
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+
 	// CodeChallengeMethodsSupported lists supported PKCE methods (if advertised).
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
 
@@ -81,11 +84,16 @@ func New(ctx context.Context, o *oauth.Options, options ...Option) (*Provider, e
 
 	p.cfg = getConfig(append([]Option{
 		WithGetOauthConfig(func(provider *go_oidc.Provider) *oauth2.Config {
+			endpoint := provider.Endpoint()
+			methods := p.TokenEndpointAuthMethodsSupported
+			if slices.Contains(methods, "client_secret_post") && !slices.Contains(methods, "client_secret_basic") {
+				endpoint.AuthStyle = oauth2.AuthStyleInParams
+			}
 			return &oauth2.Config{
 				ClientID:     o.ClientID,
 				ClientSecret: o.ClientSecret,
 				Scopes:       o.Scopes,
-				Endpoint:     provider.Endpoint(),
+				Endpoint:     endpoint,
 				RedirectURL:  o.RedirectURL.String(),
 			}
 		}),
@@ -256,13 +264,17 @@ func (p *Provider) Refresh(ctx context.Context, t *oauth2.Token, v identity.Stat
 	// Many identity providers _will not_ return `id_token` on refresh
 	// https://github.com/FusionAuth/fusionauth-issues/issues/110#issuecomment-481526544
 	rawIDToken := GetRawIDToken(newToken)
-	if p.overwriteIDTokenOnRefresh || rawIDToken != "" {
-		v.SetRawIDToken(rawIDToken)
-	}
-	if verifiedToken, err := internal.VerifyIDToken(ctx, p, rawIDToken); err == nil {
+	if rawIDToken != "" {
+		verifiedToken, err := internal.VerifyIDToken(ctx, p, rawIDToken)
+		if err != nil {
+			return nil, fmt.Errorf("identity/oidc: invalid refreshed ID token: %w", err)
+		}
 		if err := verifiedToken.Claims(v); err != nil {
 			return nil, fmt.Errorf("identity/oidc: couldn't unmarshal extra claims %w", err)
 		}
+	}
+	if p.overwriteIDTokenOnRefresh || rawIDToken != "" {
+		v.SetRawIDToken(rawIDToken)
 	}
 	return newToken, nil
 }

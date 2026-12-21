@@ -29,6 +29,7 @@ import (
 	"github.com/pomerium/pomerium/authorize"
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/testenv"
 	"github.com/pomerium/pomerium/internal/testenv/scenarios"
 	"github.com/pomerium/pomerium/internal/testenv/snippets"
@@ -632,8 +633,67 @@ func (s *SSHTestSuite) dialFrom127002(cc *gossh.ClientConfig) (*gossh.Client, er
 	return gossh.NewClient(c, chans, reqs), nil
 }
 
+func (s *SSHTestSuite) openStateCAS() (statecas.Store, *statecas.RevocationList, *statecas.SessionCache) {
+	s.T().Helper()
+	ctx := s.T().Context()
+	st, err := statecas.Open(ctx, s.env.StateStorageDSN(), statecas.OpenOptions{
+		EncryptionKey: s.env.SharedSecret(),
+	})
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { _ = st.Close() })
+	rev := statecas.NewRevocationList(st, time.Second, time.Minute, true)
+	_, err = rev.SyncOnce(ctx)
+	s.Require().NoError(err)
+	sessCache, err := statecas.NewSessionCache(ctx, rev)
+	s.Require().NoError(err)
+	return st, rev, sessCache
+}
+
 func (s *SSHTestSuite) fetchAndUpdateStreamAccessRequest(id string, f func(*databroker.Record, *session.StreamAccessRequest)) {
 	s.T().Helper()
+	if s.env.StateStorageDSN() != "" {
+		st, _, _ := s.openStateCAS()
+		coord := &statecas.ApprovalCoordinator{
+			ReplicaID:    "test-approver",
+			Store:        st,
+			PollInterval: 20 * time.Millisecond,
+		}
+		var rec statecas.ApprovalRecord
+		var err error
+		for range 50 {
+			rec, err = coord.Get(s.T().Context(), id)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, statecas.ErrNotFound) {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			s.Require().NoError(err)
+		}
+		s.Require().NoError(err)
+		s.Require().Equal(statecas.ApprovalPending, rec.State)
+		msg := session.StreamAccessRequest{
+			State: session.StreamAccessRequest_PENDING,
+			Params: &session.StreamAccessRequestParams{
+				SessionId: rec.SessionID,
+				UserId:    rec.Requester,
+				RouteId:   rec.RouteID,
+				ClusterId: rec.ClusterID,
+			},
+		}
+		f(nil, &msg)
+		_, err = coord.Decide(s.T().Context(), statecas.ApprovalDecision{
+			ID:        id,
+			Requester: rec.Requester,
+			Action:    rec.Action,
+			Approver:  "test-approver-distinct",
+			Approve:   msg.State == session.StreamAccessRequest_APPROVED,
+			Metadata:  msg.Metadata,
+		})
+		s.Require().NoError(err)
+		return
+	}
 	client := s.env.NewDataBrokerServiceClient()
 	var record *databroker.GetResponse
 	var err error
@@ -2104,16 +2164,21 @@ allow:
 	}()
 
 	sessionBindingID := SessionBindingIDFromPublicKey(user.SSHKey.PublicKey())
-	_, err = dbClient.Put(s.env.Context(), &databroker.PutRequest{
-		Records: []*databroker.Record{
-			{
-				Type:       "type.googleapis.com/session.SessionBinding",
-				Id:         sessionBindingID,
-				ModifiedAt: timestamppb.Now(),
-				DeletedAt:  timestamppb.Now(),
+	if s.env.StateStorageDSN() != "" {
+		st, _, _ := s.openStateCAS()
+		err = (&statecas.SSHBindingStore{Store: st}).RevokeSessionBinding(s.env.Context(), sessionBindingID)
+	} else {
+		_, err = dbClient.Put(s.env.Context(), &databroker.PutRequest{
+			Records: []*databroker.Record{
+				{
+					Type:       "type.googleapis.com/session.SessionBinding",
+					Id:         sessionBindingID,
+					ModifiedAt: timestamppb.Now(),
+					DeletedAt:  timestamppb.Now(),
+				},
 			},
-		},
-	})
+		})
+	}
 	s.Require().NoError(err)
 	select {
 	case <-revoked:
@@ -2163,6 +2228,38 @@ allow:
 	case idB = <-requestID:
 	case <-time.After(10 * time.Second):
 		s.Fail("timed out waiting for second request ID")
+		return
+	}
+
+	if s.env.StateStorageDSN() != "" {
+		st, _, sessCache := s.openStateCAS()
+		coord := &statecas.ApprovalCoordinator{Store: st}
+		for range 50 {
+			if !s.Len(errC, 0, "unexpected error received from client") {
+				s.FailNow((<-errC).Error())
+			}
+			if _, err := coord.Get(s.env.Context(), idA); errors.Is(err, statecas.ErrNotFound) {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			recB, err := coord.Get(s.env.Context(), idB)
+			if errors.Is(err, statecas.ErrNotFound) {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			s.Require().NoError(err)
+			s.Require().NoError(sessCache.RevokeByID(s.env.Context(), recB.SessionID))
+			for i := range 2 {
+				select {
+				case err := <-errC:
+					s.ErrorContains(err, "Permission Denied")
+				case <-time.After(10 * time.Second):
+					s.Fail(fmt.Sprintf("timed out waiting for session %d to be revoked", i))
+				}
+			}
+			return
+		}
+		s.Fail("timed out waiting for pending access requests")
 		return
 	}
 
@@ -2235,6 +2332,30 @@ allow:
 	case id = <-requestID:
 	case <-time.After(10 * time.Second):
 		s.Fail("timed out waiting for request ID")
+		return
+	}
+
+	if s.env.StateStorageDSN() != "" {
+		st, _, _ := s.openStateCAS()
+		coord := &statecas.ApprovalCoordinator{Store: st}
+		for range 50 {
+			if !s.Len(errC, 0, "unexpected error received from client") {
+				s.FailNow((<-errC).Error())
+			}
+			if _, err := coord.Get(s.env.Context(), id); errors.Is(err, statecas.ErrNotFound) {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		sessionBindingID := SessionBindingIDFromPublicKey(user.SSHKey.PublicKey())
+		s.Require().NoError((&statecas.SSHBindingStore{Store: st}).RevokeSessionBinding(s.env.Context(), sessionBindingID))
+		select {
+		case err := <-errC:
+			s.ErrorContains(err, "Permission Denied")
+		case <-time.After(10 * time.Second):
+			s.Fail("timed out waiting for session to be revoked")
+		}
 		return
 	}
 

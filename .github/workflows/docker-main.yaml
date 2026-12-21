@@ -76,10 +76,12 @@ jobs:
 
           GOOS=linux GOARCH=amd64 POMERIUM_OFFICIAL_BUILD=1 make build-go
           cp bin/pomerium dist/docker/amd64/pomerium
+          cp bin/pomerium-migrate dist/docker/amd64/pomerium-migrate
           cp -R licenses dist/docker/amd64/licenses
 
           GOOS=linux GOARCH=arm64 POMERIUM_OFFICIAL_BUILD=1 make build-go
           cp bin/pomerium dist/docker/arm64/pomerium
+          cp bin/pomerium-migrate dist/docker/arm64/pomerium-migrate
           cp -R licenses dist/docker/arm64/licenses
 
       - name: Docker Publish - Main AMD64

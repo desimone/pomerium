@@ -24,7 +24,8 @@ func TestPopulateSessionFromProfile(t *testing.T) {
 		"iss": "https://issuer.example.com",
 		"sub": "id-token-user-id",
 		"iat": 1721965070,
-		"exp": 1721965670
+		"exp": 1721965670,
+		"tenant": "a"
 	}`)) + ".fake-signature"
 	profile := &identitypb.Profile{
 		IdToken: []byte(idToken),
@@ -35,8 +36,9 @@ func TestPopulateSessionFromProfile(t *testing.T) {
 		}`),
 		Claims: &structpb.Struct{
 			Fields: map[string]*structpb.Value{
-				"name":  structpb.NewStringValue("John Doe"),
-				"email": structpb.NewStringValue("john.doe@example.com"),
+				"name":   structpb.NewStringValue("John Doe"),
+				"email":  structpb.NewStringValue("john.doe@example.com"),
+				"tenant": structpb.NewStringValue("a"),
 			},
 		},
 	}
@@ -62,8 +64,10 @@ func TestPopulateSessionFromProfile(t *testing.T) {
 			ExpiresAt:    &timestamppb.Timestamp{Seconds: 1721995200},
 		},
 		Claims: map[string]*structpb.ListValue{
-			"name":  {Values: []*structpb.Value{structpb.NewStringValue("John Doe")}},
-			"email": {Values: []*structpb.Value{structpb.NewStringValue("john.doe@example.com")}},
+			"name":   {Values: []*structpb.Value{structpb.NewStringValue("John Doe")}},
+			"email":  {Values: []*structpb.Value{structpb.NewStringValue("john.doe@example.com")}},
+			"tenant": {Values: []*structpb.Value{structpb.NewStringValue("a")}},
 		},
+		UserInfoClaimKeys: []string{"email", "name"},
 	}, &s)
 }

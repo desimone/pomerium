@@ -35,6 +35,8 @@ func main() {
 	root.SetVersionTemplate(versionTemplate())
 	root.AddCommand(zero_cmd.BuildRootCmd())
 	root.AddCommand(health.BuildHealthCommand())
+	root.AddCommand(buildValidateCmd(&configFile))
+	root.AddCommand(buildInspectCmd(&configFile))
 	root.PersistentFlags().StringVar(&configFile, "config", "", "Specify configuration file location")
 	log.SetLevel(zerolog.InfoLevel)
 
@@ -68,6 +70,48 @@ func run(ctx context.Context, configFile string) error {
 	}
 
 	return pomerium.Run(ctx, src)
+}
+
+func buildValidateCmd(configFile *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "validate",
+		Short: "Validate configuration offline without opening network or bucket connections",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if _, err := config.LoadOptionsFromConfig(*configFile); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "configuration valid")
+			return nil
+		},
+	}
+}
+
+func buildInspectCmd(configFile *string) *cobra.Command {
+	var socketPath, outputFormat string
+	cmd := &cobra.Command{
+		Use:   "inspect",
+		Short: "Inspect local revisions, deadlines, route generations, and blocked reasons over the 0600 Unix socket",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if outputFormat != "" && outputFormat != "json" {
+				return fmt.Errorf("unsupported output format %q (use json)", outputFormat)
+			}
+			sp := socketPath
+			if sp == "" && *configFile != "" {
+				if opts, err := config.LoadOptionsFromConfig(*configFile); err == nil {
+					sp = opts.InspectSocketPath
+				}
+			}
+			raw, err := pomerium.FetchInspect(cmd.Context(), sp)
+			if err != nil {
+				return err
+			}
+			_, err = cmd.OutOrStdout().Write(raw)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&socketPath, "socket", "", "Path to Pomerium's 0600 inspect Unix socket")
+	cmd.Flags().StringVarP(&outputFormat, "output", "o", "json", "Output format (json)")
+	return cmd
 }
 
 // Converts the "-config" and "-version" single-dash style flags to the

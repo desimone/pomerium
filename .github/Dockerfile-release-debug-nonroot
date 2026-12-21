@@ -25,6 +25,7 @@ RUN apt-get update \
     && chown -R 65532:65532 /data /pomerium
 COPY licenses/POMERIUM-COMMUNITY-LICENSE-1.0.txt /pomerium/LICENSE
 COPY pomerium /bin/
+COPY pomerium-migrate /bin/
 USER 65532:65532
 ENTRYPOINT [ "/bin/pomerium" ]
 CMD ["--config","/pomerium/config.yaml"]

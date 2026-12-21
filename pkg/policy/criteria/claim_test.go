@@ -9,6 +9,7 @@ import (
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/grpc/session"
 	"github.com/pomerium/pomerium/pkg/grpc/user"
+	"github.com/pomerium/pomerium/pkg/identity"
 )
 
 func TestClaim(t *testing.T) {
@@ -145,6 +146,30 @@ allow:
 		require.NoError(t, err)
 		require.Equal(t, A{true, A{ReasonClaimOK}, M{}}, res["allow"])
 		require.Equal(t, A{false, A{}}, res["deny"])
+	})
+	t.Run("provider sessions have independent claims", func(t *testing.T) {
+		records := []*databroker.Record{
+			makeRecord(&user.User{Id: "user", Claims: identity.FlattenedClaims{"groups": {"engineering"}}.ToPB()}),
+			makeRecord(&session.Session{Id: "a", UserId: "user", IdpId: "client-a"}),
+			makeRecord(&session.Session{
+				Id: "b", UserId: "user", IdpId: "client-b",
+				Claims: identity.FlattenedClaims{"groups": {"support"}}.ToPB(),
+			}),
+		}
+		for _, id := range []string{"a", "b"} {
+			res, err := evaluate(t, `allow:
+  and:
+    - claim/groups: engineering
+`, records, Input{Session: InputSession{ID: id}})
+			require.NoError(t, err)
+			require.Equal(t, A{false, A{ReasonClaimUnauthorized}, M{}}, res["allow"])
+		}
+		res, err := evaluate(t, `allow:
+  and:
+    - claim/groups: support
+`, records, Input{Session: InputSession{ID: "b"}})
+		require.NoError(t, err)
+		require.Equal(t, A{true, A{ReasonClaimOK}, M{}}, res["allow"])
 	})
 	t.Run("special keys", func(t *testing.T) {
 		t.Parallel()

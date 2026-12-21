@@ -23,6 +23,8 @@ const (
 	InvalidScope ErrorCode = "invalid_scope"
 	// ServerError The authorization server encountered an unexpected condition that prevented it from fulfilling the request.
 	ServerError ErrorCode = "server_error"
+	// TemporarilyUnavailable The authorization server is currently unable to handle the request due to a temporary overloading or maintenance.
+	TemporarilyUnavailable ErrorCode = "temporarily_unavailable"
 )
 
 type Error struct {

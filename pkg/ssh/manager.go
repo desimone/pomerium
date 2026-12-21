@@ -309,7 +309,9 @@ func (sm *StreamManager) updateRecordsBinding(ctx context.Context, _ uint64, rec
 
 func (sm *StreamManager) onSessionDeleted(ctx context.Context, sessionID string, reason string) {
 	sm.indexer.OnSessionDeleted(sessionID)
-	sm.accessRequestMgr.OnSessionRevoked(ctx, sessionID)
+	if sm.accessRequestMgr != nil {
+		sm.accessRequestMgr.OnSessionRevoked(ctx, sessionID)
+	}
 	for streamID := range sm.sessionStreams[sessionID] {
 		log.Ctx(ctx).Debug().
 			Str("session-id", sessionID).
@@ -324,7 +326,7 @@ func (sm *StreamManager) onSessionBindingDeleted(ctx context.Context, sessionBin
 	// waiting on an access request approval, it will have a session binding but
 	// will not be authorized yet. Streams are not tracked in sessionStreams and
 	// bindingStreams until they are fully authorized.
-	if sessionID != "" {
+	if sessionID != "" && sm.accessRequestMgr != nil {
 		sm.accessRequestMgr.OnSessionRevoked(ctx, sessionID)
 	}
 
@@ -444,25 +446,51 @@ func (sm *StreamManager) waitForInitialSync(ctx context.Context) error {
 func (sm *StreamManager) Run(ctx context.Context) error {
 	sm.edsServer = delta.NewServer(ctx, sm.edsCache, sm)
 	eg, eCtx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		syncer := NewFailoverTolerantSyncer(
-			eCtx,
-			"ssh-auth-session-sync",
-			sm.sessionSyncer,
-			databrokerutil.WithTypeURL(protoutil.GetTypeURLFor[session.Session]()),
-		)
-		return syncer.Run(eCtx)
-	})
+	if sm.cfg != nil && sm.cfg.Options != nil && sm.cfg.Options.LegacyDataBrokerDisabled() {
+		sm.onInitialSyncDoneSession()
+		sm.onInitialSyncDoneBinding()
+		eg.Go(func() error {
+			interval := sm.cfg.Options.StateRevocationSyncInterval
+			if interval <= 0 {
+				interval = 5 * time.Second
+			}
+			if interval < 200*time.Millisecond {
+				interval = 200 * time.Millisecond
+			}
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-eCtx.Done():
+					return nil
+				case <-t.C:
+					if sm.hasActiveStreams() {
+						sm.TriggerReauth()
+					}
+				}
+			}
+		})
+	} else {
+		eg.Go(func() error {
+			syncer := NewFailoverTolerantSyncer(
+				eCtx,
+				"ssh-auth-session-sync",
+				sm.sessionSyncer,
+				databrokerutil.WithTypeURL(protoutil.GetTypeURLFor[session.Session]()),
+			)
+			return syncer.Run(eCtx)
+		})
 
-	eg.Go(func() error {
-		syncer := NewFailoverTolerantSyncer(
-			eCtx,
-			"ssh-auth-session-binding-sync",
-			sm.bindingSyncer,
-			databrokerutil.WithTypeURL(protoutil.GetTypeURLFor[session.SessionBinding]()),
-		)
-		return syncer.Run(eCtx)
-	})
+		eg.Go(func() error {
+			syncer := NewFailoverTolerantSyncer(
+				eCtx,
+				"ssh-auth-session-binding-sync",
+				sm.bindingSyncer,
+				databrokerutil.WithTypeURL(protoutil.GetTypeURLFor[session.SessionBinding]()),
+			)
+			return syncer.Run(eCtx)
+		})
+	}
 	eg.Go(func() error {
 		sm.reauthLoop(eCtx)
 		return ErrReauthDone
@@ -664,6 +692,24 @@ func buildLbEndpoint(streamID uint64, metadata *extensions_ssh.EndpointMetadata)
 		},
 		HealthStatus: corev3.HealthStatus_UNKNOWN,
 	}
+}
+
+// TriggerReauth schedules a non-blocking re-evaluation of every open SSH stream
+// held by this replica (called when revocations change or local trust expires).
+func (sm *StreamManager) TriggerReauth() {
+	if sm == nil {
+		return
+	}
+	select {
+	case sm.reauthC <- struct{}{}:
+	default:
+	}
+}
+
+func (sm *StreamManager) hasActiveStreams() bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return len(sm.activeStreams) > 0
 }
 
 func (sm *StreamManager) reauthLoop(ctx context.Context) {

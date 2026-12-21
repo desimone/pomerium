@@ -517,29 +517,26 @@ func (srv *Server) envoyReady(ctx context.Context) error {
 
 func (srv *Server) readiness(ctx context.Context, exited chan struct{}) {
 	log.Ctx(ctx).Debug().Msg("envoy: starting readiness check")
-	ticker := time.NewTicker(time.Second * 30)
-	defer ticker.Stop()
-
-	firstC := time.After(time.Second)
+	const (
+		unreadyInterval = time.Second
+		readyInterval   = 30 * time.Second
+	)
+	timer := time.NewTimer(unreadyInterval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-exited:
 			return
 		case <-ctx.Done():
-			// small optimization to bring up envoy as ready
 			return
-		case <-firstC:
+		case <-timer.C:
 			if err := srv.envoyReady(ctx); err != nil {
 				health.ReportError(health.EnvoyServer, err)
+				timer.Reset(unreadyInterval)
 			} else {
 				health.ReportRunning(health.EnvoyServer)
-			}
-		case <-ticker.C:
-			if err := srv.envoyReady(ctx); err != nil {
-				health.ReportError(health.EnvoyServer, err)
-			} else {
-				health.ReportRunning(health.EnvoyServer)
+				timer.Reset(readyInterval)
 			}
 		}
 	}

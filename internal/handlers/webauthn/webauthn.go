@@ -19,6 +19,7 @@ import (
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/middleware"
 	"github.com/pomerium/pomerium/internal/sessions"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/pkg/endpoints"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
@@ -28,6 +29,7 @@ import (
 	"github.com/pomerium/pomerium/pkg/webauthnutil"
 	"github.com/pomerium/pomerium/ui"
 	"github.com/pomerium/webauthn"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxAuthenticateResponses = 5
@@ -48,6 +50,9 @@ type State struct {
 	AuthenticateURL         *url.URL
 	InternalAuthenticateURL *url.URL
 	Client                  databroker.DataBrokerServiceClient
+	Devices                 *statecas.DeviceStore
+	Sessions                *statecas.SessionCache
+	User                    *user.User
 	RelyingParty            *webauthn.RelyingParty
 	Session                 *session.Session
 	SessionHandle           *session.Handle
@@ -95,20 +100,23 @@ func (h *Handler) getOptions(r *http.Request, state *State, deviceTypeParam stri
 	requestOptions *webauthn.PublicKeyCredentialRequestOptions,
 	err error,
 ) {
+	if state == nil || (state.Client == nil && state.Devices == nil) {
+		return nil, nil, nil
+	}
 	// get the user information
-	u, err := user.Get(r.Context(), state.Client, state.Session.GetUserId())
+	u, err := getUserRecord(r.Context(), state)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	// get the device credentials
-	knownDeviceCredentials, err := getKnownDeviceCredentials(r.Context(), state.Client, u.GetDeviceCredentialIds()...)
+	knownDeviceCredentials, err := getKnownDeviceCredentials(r.Context(), state, u.GetDeviceCredentialIds()...)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	// get the stored device type
-	deviceType := webauthnutil.GetDeviceType(r.Context(), state.Client, deviceTypeParam)
+	deviceType := getDeviceType(r.Context(), state, deviceTypeParam)
 
 	creationOptions = webauthnutil.GenerateCreationOptions(r, state.SharedKey, deviceType, u)
 	requestOptions = webauthnutil.GenerateRequestOptions(r, state.SharedKey, deviceType, knownDeviceCredentials)
@@ -170,16 +178,16 @@ func (h *Handler) handleAuthenticate(w http.ResponseWriter, r *http.Request, sta
 	credential.Response.UserHandle = webauthnutil.GetUserEntityID(state.Session.GetUserId())
 
 	// get the user information
-	u, err := user.Get(ctx, state.Client, state.Session.GetUserId())
+	u, err := getUserRecord(ctx, state)
 	if err != nil {
 		return fmt.Errorf("error retrieving user record: %w", err)
 	}
 
 	// get the stored device type
-	deviceType := webauthnutil.GetDeviceType(ctx, state.Client, deviceTypeParam)
+	deviceType := getDeviceType(ctx, state, deviceTypeParam)
 
 	// get the device credentials
-	knownDeviceCredentials, err := getKnownDeviceCredentials(ctx, state.Client, u.GetDeviceCredentialIds()...)
+	knownDeviceCredentials, err := getKnownDeviceCredentials(ctx, state, u.GetDeviceCredentialIds()...)
 	if err != nil {
 		return fmt.Errorf("error retrieving webauthn known device credentials: %w", err)
 	}
@@ -222,7 +230,7 @@ func (h *Handler) handleAuthenticate(w http.ResponseWriter, r *http.Request, sta
 		}
 
 		// store the updated device credential
-		err = device.PutCredential(ctx, state.Client, deviceCredential)
+		err = putDeviceCredential(ctx, state, deviceCredential)
 		if err != nil {
 			return err
 		}
@@ -263,13 +271,13 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request, state *
 	}
 
 	// get the user information
-	u, err := user.Get(ctx, state.Client, state.Session.GetUserId())
+	u, err := getUserRecord(ctx, state)
 	if err != nil {
 		return fmt.Errorf("error retrieving user record: %w", err)
 	}
 
 	// get the stored device type
-	deviceType := webauthnutil.GetDeviceType(ctx, state.Client, deviceTypeParam)
+	deviceType := getDeviceType(ctx, state, deviceTypeParam)
 
 	creationOptions, err := webauthnutil.GetCreationOptionsForCredential(
 		r,
@@ -297,7 +305,10 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request, state *
 
 	deviceCredentialID := webauthnutil.GetDeviceCredentialID(serverCredential.ID)
 
-	deviceEnrollment, err := getOrCreateDeviceEnrollment(ctx, r, state, deviceType.GetId(), deviceCredentialID, u)
+	// Load and validate the enrollment without finalizing EnrolledAt yet, so a
+	// transient failure while persisting the credential or user index does not
+	// burn the enrollment token before a retry can complete the same enrollment.
+	deviceEnrollment, err := loadOrPrepareDeviceEnrollment(ctx, r, state, deviceType.GetId(), deviceCredentialID, u)
 	if err != nil {
 		return err
 	}
@@ -318,25 +329,42 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request, state *
 			},
 		},
 	}
-	err = device.PutCredential(ctx, state.Client, deviceCredential)
+	err = putDeviceCredential(ctx, state, deviceCredential)
 	if err != nil {
 		return err
 	}
 
 	// save the user
 	u.AddDeviceCredentialID(deviceCredential.GetId())
-	_, err = databroker.Put(ctx, state.Client, u)
+	if state.Devices != nil {
+		err = state.Devices.AddUserDeviceCredentialID(ctx, u.GetId(), deviceCredential.GetId())
+	} else {
+		_, err = databroker.Put(ctx, state.Client, u)
+	}
 	if err != nil {
 		return err
 	}
 
-	// update the session
-	state.Session.DeviceCredentials = append(state.Session.DeviceCredentials, &session.Session_DeviceCredential{
-		TypeId: deviceType.GetId(),
-		Credential: &session.Session_DeviceCredential_Id{
-			Id: webauthnutil.GetDeviceCredentialID(serverCredential.ID),
-		},
-	})
+	if err := finalizeDeviceEnrollment(ctx, r, state, deviceEnrollment, deviceCredentialID); err != nil {
+		return err
+	}
+
+	// update the session idempotently so retries do not duplicate the credential entry
+	hasCred := false
+	for _, existing := range state.Session.GetDeviceCredentials() {
+		if existing.GetTypeId() == deviceType.GetId() && existing.GetId() == deviceCredentialID {
+			hasCred = true
+			break
+		}
+	}
+	if !hasCred {
+		state.Session.DeviceCredentials = append(state.Session.DeviceCredentials, &session.Session_DeviceCredential{
+			TypeId: deviceType.GetId(),
+			Credential: &session.Session_DeviceCredential_Id{
+				Id: deviceCredentialID,
+			},
+		})
+	}
 
 	return h.saveSessionAndRedirect(w, r, state, redirectURIParam)
 }
@@ -345,7 +373,7 @@ func (h *Handler) handleUnregister(w http.ResponseWriter, r *http.Request, state
 	ctx := r.Context()
 
 	// get the user information
-	u, err := user.Get(ctx, state.Client, state.Session.GetUserId())
+	u, err := getUserRecord(ctx, state)
 	if err != nil {
 		return err
 	}
@@ -361,20 +389,23 @@ func (h *Handler) handleUnregister(w http.ResponseWriter, r *http.Request, state
 	}
 
 	// delete the credential
-	deviceCredential, err := device.DeleteCredential(ctx, state.Client, deviceCredentialID)
+	deviceCredential, err := deleteDeviceCredential(ctx, state, deviceCredentialID)
 	if err != nil {
 		return err
 	}
 
 	// delete the corresponding enrollment
-	_, err = device.DeleteEnrollment(ctx, state.Client, deviceCredential.GetEnrollmentId())
-	if err != nil {
+	if err = deleteDeviceEnrollment(ctx, state, deviceCredential.GetEnrollmentId()); err != nil {
 		return err
 	}
 
 	// remove the credential from the user
 	u.RemoveDeviceCredentialID(deviceCredentialID)
-	_, err = databroker.Put(ctx, state.Client, u)
+	if state.Devices != nil {
+		err = state.Devices.RemoveUserDeviceCredentialID(ctx, u.GetId(), deviceCredentialID)
+	} else {
+		_, err = databroker.Put(ctx, state.Client, u)
+	}
 	if err != nil {
 		return err
 	}
@@ -407,6 +438,26 @@ func (h *Handler) handleView(w http.ResponseWriter, r *http.Request, state *Stat
 }
 
 func (h *Handler) saveSessionAndRedirect(w http.ResponseWriter, r *http.Request, state *State, rawRedirectURI string) error {
+	if state.Sessions != nil {
+		creds := state.Session.GetDeviceCredentials()
+		if _, err := state.Sessions.Update(r.Context(), state.SessionHandle, state.Session.GetId(), func(s *session.Session, u *user.User) error {
+			s.DeviceCredentials = creds
+			if state.Devices != nil && u != nil {
+				if ids, err := state.Devices.GetUserDeviceCredentialIDs(r.Context(), s.GetUserId()); err == nil {
+					u.DeviceCredentialIds = ids
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := state.SessionStore.WriteSessionHandle(w, state.SessionHandle); err != nil {
+			return err
+		}
+		httputil.Redirect(w, r, rawRedirectURI, http.StatusFound)
+		return nil
+	}
+
 	fm, err := fieldmaskpb.New(state.Session, "device_credentials")
 	if err != nil {
 		return fmt.Errorf("internal error: %w", err)
@@ -430,18 +481,85 @@ func (h *Handler) saveSessionAndRedirect(w http.ResponseWriter, r *http.Request,
 	return nil
 }
 
+func getUserRecord(ctx context.Context, state *State) (*user.User, error) {
+	if state.Devices != nil {
+		var u *user.User
+		if state.User != nil {
+			u = proto.CloneOf(state.User)
+		} else {
+			u = &user.User{Id: state.Session.GetUserId()}
+		}
+		ids, err := state.Devices.GetUserDeviceCredentialIDs(ctx, u.GetId())
+		if err != nil {
+			return nil, err
+		}
+		u.DeviceCredentialIds = ids
+		return u, nil
+	}
+	return user.Get(ctx, state.Client, state.Session.GetUserId())
+}
+
+func getDeviceType(ctx context.Context, state *State, deviceTypeID string) *device.Type {
+	if state.Devices != nil {
+		dt, err := state.Devices.GetDeviceType(ctx, deviceTypeID)
+		if err == nil && dt != nil {
+			return dt
+		}
+		return webauthnutil.PredefinedDeviceType(deviceTypeID)
+	}
+	return webauthnutil.GetDeviceType(ctx, state.Client, deviceTypeID)
+}
+
+func putDeviceCredential(ctx context.Context, state *State, cred *device.Credential) error {
+	if state.Devices != nil {
+		return state.Devices.PutDeviceCredential(ctx, cred)
+	}
+	return device.PutCredential(ctx, state.Client, cred)
+}
+
+func deleteDeviceCredential(ctx context.Context, state *State, id string) (*device.Credential, error) {
+	if state.Devices != nil {
+		return state.Devices.DeleteDeviceCredential(ctx, id)
+	}
+	return device.DeleteCredential(ctx, state.Client, id)
+}
+
+func deleteDeviceEnrollment(ctx context.Context, state *State, id string) error {
+	if state.Devices != nil {
+		_, err := state.Devices.DeleteDeviceEnrollment(ctx, id)
+		if errors.Is(err, statecas.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	_, err := device.DeleteEnrollment(ctx, state.Client, id)
+	return err
+}
+
 func getKnownDeviceCredentials(
 	ctx context.Context,
-	client databroker.DataBrokerServiceClient,
+	state *State,
 	deviceCredentialIDs ...string,
 ) ([]*device.Credential, error) {
 	var knownDeviceCredentials []*device.Credential
 	for _, deviceCredentialID := range deviceCredentialIDs {
-		deviceCredential, err := device.GetCredential(ctx, client, deviceCredentialID)
-		if status.Code(err) == codes.NotFound {
-			// ignore missing devices
-			continue
-		} else if err != nil {
+		var (
+			deviceCredential *device.Credential
+			err              error
+		)
+		if state.Devices != nil {
+			deviceCredential, err = state.Devices.GetDeviceCredential(ctx, deviceCredentialID)
+			if errors.Is(err, statecas.ErrNotFound) {
+				continue
+			}
+		} else {
+			deviceCredential, err = device.GetCredential(ctx, state.Client, deviceCredentialID)
+			if status.Code(err) == codes.NotFound {
+				// ignore missing devices
+				continue
+			}
+		}
+		if err != nil {
 			return nil, httputil.NewError(http.StatusInternalServerError,
 				fmt.Errorf("error retrieving device credential: %w", err))
 		}
@@ -450,7 +568,7 @@ func getKnownDeviceCredentials(
 	return knownDeviceCredentials, nil
 }
 
-func getOrCreateDeviceEnrollment(
+func loadOrPrepareDeviceEnrollment(
 	ctx context.Context,
 	r *http.Request,
 	state *State,
@@ -458,49 +576,88 @@ func getOrCreateDeviceEnrollment(
 	deviceCredentialID string,
 	u *user.User,
 ) (*device.Enrollment, error) {
-	var deviceEnrollment *device.Enrollment
-
 	enrollmentTokenParam := r.FormValue(urlutil.QueryEnrollmentToken)
 	if enrollmentTokenParam == "" {
 		// create a new enrollment
-		deviceEnrollment = &device.Enrollment{
+		return &device.Enrollment{
 			Id:     uuid.New().String(),
 			TypeId: deviceTypeID,
 			UserId: u.GetId(),
-		}
-	} else {
-		// use an existing enrollment
-		deviceEnrollmentID, err := webauthnutil.ParseAndVerifyEnrollmentToken(state.SharedKey, enrollmentTokenParam)
-		if err != nil {
-			return nil, httputil.NewError(http.StatusBadRequest, fmt.Errorf("invalid enrollment token: %w", err))
-		}
-
-		deviceEnrollment, err = device.GetEnrollment(ctx, state.Client, deviceEnrollmentID)
-		if err != nil {
-			return nil, err
-		}
-
-		if deviceEnrollment.GetTypeId() != deviceTypeID {
-			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong device type"))
-		}
-
-		if deviceEnrollment.GetUserId() != u.GetId() {
-			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong user id"))
-		}
-
-		if deviceEnrollment.GetEnrolledAt().IsValid() {
-			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: already used for existing credential"))
-		}
+		}, nil
 	}
 
+	// use an existing enrollment
+	deviceEnrollmentID, err := webauthnutil.ParseAndVerifyEnrollmentToken(state.SharedKey, enrollmentTokenParam)
+	if err != nil {
+		return nil, httputil.NewError(http.StatusBadRequest, fmt.Errorf("invalid enrollment token: %w", err))
+	}
+
+	var deviceEnrollment *device.Enrollment
+	if state.Devices != nil {
+		deviceEnrollment, err = state.Devices.ClaimDeviceEnrollment(ctx, deviceEnrollmentID, deviceTypeID, u.GetId(), deviceCredentialID)
+		switch {
+		case errors.Is(err, statecas.ErrDeviceEnrollmentWrongType):
+			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong device type"))
+		case errors.Is(err, statecas.ErrDeviceEnrollmentWrongUser):
+			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong user id"))
+		case errors.Is(err, statecas.ErrDeviceEnrollmentAlreadyUsed):
+			return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: already used for existing credential"))
+		case err != nil:
+			return nil, err
+		}
+		return deviceEnrollment, nil
+	}
+
+	deviceEnrollment, err = device.GetEnrollment(ctx, state.Client, deviceEnrollmentID)
+	if err != nil {
+		return nil, err
+	}
+
+	if deviceEnrollment.GetTypeId() != deviceTypeID {
+		return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong device type"))
+	}
+
+	if deviceEnrollment.GetUserId() != u.GetId() {
+		return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: wrong user id"))
+	}
+
+	if deviceEnrollment.GetEnrolledAt().IsValid() && deviceEnrollment.GetCredentialId() != deviceCredentialID {
+		return nil, httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: already used for existing credential"))
+	}
+
+	return deviceEnrollment, nil
+}
+
+func finalizeDeviceEnrollment(
+	ctx context.Context,
+	r *http.Request,
+	state *State,
+	deviceEnrollment *device.Enrollment,
+	deviceCredentialID string,
+) error {
+	if deviceEnrollment.GetEnrolledAt().IsValid() && deviceEnrollment.GetCredentialId() == deviceCredentialID {
+		return nil
+	}
+	if state.Devices != nil && r.FormValue(urlutil.QueryEnrollmentToken) != "" {
+		_, err := state.Devices.FinalizeDeviceEnrollment(
+			ctx,
+			deviceEnrollment.GetId(),
+			deviceCredentialID,
+			r.UserAgent(),
+			httputil.GetClientIPAddress(r),
+		)
+		if errors.Is(err, statecas.ErrDeviceEnrollmentAlreadyUsed) {
+			return httputil.NewError(http.StatusForbidden, fmt.Errorf("invalid enrollment token: already used for existing credential"))
+		}
+		return err
+	}
 	deviceEnrollment.CredentialId = deviceCredentialID
 	deviceEnrollment.EnrolledAt = timestamppb.Now()
 	deviceEnrollment.UserAgent = r.UserAgent()
 	deviceEnrollment.IpAddress = httputil.GetClientIPAddress(r)
 
-	err := device.PutEnrollment(ctx, state.Client, deviceEnrollment)
-	if err != nil {
-		return nil, err
+	if state.Devices != nil {
+		return state.Devices.PutDeviceEnrollment(ctx, deviceEnrollment)
 	}
-	return deviceEnrollment, nil
+	return device.PutEnrollment(ctx, state.Client, deviceEnrollment)
 }

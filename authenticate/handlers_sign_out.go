@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/pomerium/pomerium/internal/handlers"
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/pkg/endpoints"
+	"github.com/pomerium/pomerium/pkg/identity"
+	"github.com/pomerium/pomerium/pkg/identity/manager"
 	"github.com/pomerium/pomerium/pkg/identity/oidc"
 	"github.com/pomerium/pomerium/pkg/identity/oidc/hosted"
 )
@@ -53,7 +56,10 @@ func (a *Authenticate) signOutAndRedirect(w http.ResponseWriter, r *http.Request
 		return err
 	}
 
-	rawIDToken := a.revokeSession(ctx, w, r)
+	rawIDToken, err := a.revokeSession(ctx, w, r, authenticator)
+	if err != nil {
+		return httputil.NewError(http.StatusServiceUnavailable, err)
+	}
 
 	authenticateURL, err := options.GetAuthenticateURL()
 	if err != nil {
@@ -91,24 +97,49 @@ func (a *Authenticate) signOutAndRedirect(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
-// revokeSession always clears the local session and tries to revoke the associated session stored in the
-// databroker. If successful, it returns the original `id_token` of the session, if failed, returns
-// and empty string.
-func (a *Authenticate) revokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) string {
+// Revoke the authoritative session before completing upstream sign-out.
+func (a *Authenticate) revokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request, authenticator identity.Authenticator) (string, error) {
 	state := a.state.Load()
 	options := a.options.Load()
 
 	// clear the user's local session no matter what
 	defer state.sessionHandleWriter.ClearSessionHandle(w)
 
-	idpID := r.FormValue(urlutil.QueryIdentityProviderID)
-
-	authenticator, err := a.cfg.getIdentityProvider(a.backgroundCtx, a.tracerProvider, options, idpID)
-	if err != nil {
-		return ""
-	}
-
+	var raw string
 	h, _ := a.getSessionHandleFromRequest(r)
 
-	return state.flow.RevokeSession(ctx, r, authenticator, h)
+	if a.cfg.revocations != nil && h != nil {
+		ttl := options.CookieExpire
+		if ttl <= 0 {
+			ttl = 24 * time.Hour
+		}
+		if a.cfg.sessions != nil {
+			revoked, err := a.cfg.sessions.Revoke(ctx, h)
+			if err != nil {
+				return "", err
+			}
+			if revoked != nil {
+				raw = revoked.GetIdToken().GetRaw()
+				if revoked.OauthToken != nil {
+					if err := authenticator.Revoke(ctx, manager.FromOAuthToken(revoked.OauthToken)); err != nil {
+						log.Ctx(ctx).Error().Err(err).Msg("authenticate: upstream token revocation failed")
+					}
+				}
+			}
+		} else if h.Id != "" {
+			if rerr := a.cfg.revocations.RevokeSession(ctx, h.Id, "authenticate sign_out", ttl); rerr != nil {
+				log.Ctx(ctx).Error().Err(rerr).Str("session-id", h.Id).Msg("authenticate: failed to record session revocation")
+			}
+		}
+		if r.FormValue("revoke_all_user_sessions") == "true" && h.UserId != "" {
+			if rerr := a.cfg.revocations.RevokeUserBefore(ctx, h.UserId, time.Now().UTC(), "authenticate user sign_out", ttl); rerr != nil {
+				return "", rerr
+			}
+		}
+	}
+
+	if a.cfg.sessions != nil {
+		return raw, nil
+	}
+	return state.flow.RevokeSession(ctx, r, authenticator, h), nil
 }

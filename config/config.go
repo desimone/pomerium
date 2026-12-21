@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	"github.com/pomerium/pomerium/pkg/hpke"
 	"github.com/pomerium/pomerium/pkg/netutil"
 	"github.com/pomerium/pomerium/pkg/nullable"
+	"github.com/pomerium/pomerium/pkg/policy/parser"
 )
 
 // MetricsScrapeEndpoint defines additional metrics endpoints that would be scraped and exposed by pomerium
@@ -83,11 +85,19 @@ func New(options *Options) *Config {
 	}
 }
 
-// Clone creates a clone of the config.
+// Clone creates a clone of the config with independent mutable policy slices
+// and maps so subsequent config updates never mutate previously published views.
 func (cfg *Config) Clone() *Config {
 	newOptions := new(Options)
 	if cfg.Options != nil {
 		*newOptions = *cfg.Options
+		newOptions.Policies = clonePolicies(cfg.Options.Policies)
+		newOptions.Routes = clonePolicies(cfg.Options.Routes)
+		newOptions.AdditionalPolicies = clonePolicies(cfg.Options.AdditionalPolicies)
+		newOptions.RuntimeFlags = maps.Clone(cfg.Options.RuntimeFlags)
+		newOptions.SetResponseHeaders = maps.Clone(cfg.Options.SetResponseHeaders)
+		newOptions.IdentityProviders = maps.Clone(cfg.Options.IdentityProviders)
+		newOptions.StateApprovalOperators = slices.Clone(cfg.Options.StateApprovalOperators)
 	}
 
 	endpoints := make([]MetricsScrapeEndpoint, len(cfg.MetricsScrapeEndpoints))
@@ -112,6 +122,61 @@ func (cfg *Config) Clone() *Config {
 		DerivedCertificates: cfg.DerivedCertificates,
 		DerivedCAPEM:        cfg.DerivedCAPEM,
 	}
+}
+
+func clonePolicies(in []Policy) []Policy {
+	if in == nil {
+		return nil
+	}
+	out := make([]Policy, len(in))
+	for i, p := range in {
+		out[i] = clonePolicy(p)
+	}
+	return out
+}
+
+func clonePolicy(p Policy) Policy {
+	p.Policy = clonePPLPolicy(p.Policy)
+	p.SetRequestHeaders = maps.Clone(p.SetRequestHeaders)
+	p.SetResponseHeaders = maps.Clone(p.SetResponseHeaders)
+	p.AllowedUsers = slices.Clone(p.AllowedUsers)
+	p.AllowedDomains = slices.Clone(p.AllowedDomains)
+	if p.SubPolicies != nil {
+		subs := make([]SubPolicy, len(p.SubPolicies))
+		for i, sp := range p.SubPolicies {
+			sp.AllowedUsers = slices.Clone(sp.AllowedUsers)
+			sp.AllowedDomains = slices.Clone(sp.AllowedDomains)
+			sp.Rego = slices.Clone(sp.Rego)
+			subs[i] = sp
+		}
+		p.SubPolicies = subs
+	}
+	if p.UpstreamTunnel != nil {
+		ut := *p.UpstreamTunnel
+		ut.SSHPolicy = clonePPLPolicy(ut.SSHPolicy)
+		ut.SSHPolicyRego = slices.Clone(ut.SSHPolicyRego)
+		p.UpstreamTunnel = &ut
+	}
+	return p
+}
+
+func clonePPLPolicy(src *PPLPolicy) *PPLPolicy {
+	if src == nil {
+		return nil
+	}
+	dst := &PPLPolicy{Source: src.Source}
+	if src.Policy != nil {
+		rules := make([]parser.Rule, len(src.Policy.Rules))
+		for i, r := range src.Policy.Rules {
+			r.And = slices.Clone(r.And)
+			r.Or = slices.Clone(r.Or)
+			r.Not = slices.Clone(r.Not)
+			r.Nor = slices.Clone(r.Nor)
+			rules[i] = r
+		}
+		dst.Policy = &parser.Policy{Rules: rules}
+	}
+	return dst
 }
 
 // AllCertificateAuthoritiesPEM returns all CAs as PEM bundle bytes

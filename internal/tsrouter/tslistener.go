@@ -18,10 +18,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/telemetry"
 	"github.com/pomerium/pomerium/pkg/databrokerutil"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
@@ -85,6 +87,25 @@ func (l *tsListener) Start(ctx context.Context) {
 
 	ctx, l.stop = context.WithCancelCause(ctx)
 
+	if l.tsRouterConfig != nil && l.tsRouterConfig.stateStore != nil {
+		holderID := l.tsRouterConfig.replicaID
+		if holderID == "" {
+			holderID = "tslistener"
+		}
+		lease := &statecas.CASLease{
+			Store:    l.tsRouterConfig.stateStore,
+			Name:     "tslistener/" + l.Settings.Hostname.Value,
+			HolderID: holderID,
+			TTL:      30 * time.Second,
+		}
+		l.runTillDone(ctx, func() error {
+			return lease.Run(ctx, func(lctx context.Context) error {
+				return l.runLeased(lctx, nil)
+			})
+		})
+		return
+	}
+
 	client := databroker.NewDataBrokerServiceClient(l.cc)
 
 	// the actual tsnet listener is run within a lease so that only one Pomerium Proxy
@@ -114,9 +135,15 @@ func (l *tsListener) runLeased(ctx context.Context, client databroker.DataBroker
 
 	dir := filepath.Join(l.tsRouterConfig.directory, l.Settings.Hostname.Value)
 	logger := l.telemetry.Logger(ctx)
+	var ipnStore ipn.StateStore
+	if l.tsRouterConfig != nil && l.tsRouterConfig.stateStore != nil {
+		ipnStore = newStateCASTSListenerStateStore(ctx, l, l.tsRouterConfig.stateStore)
+	} else {
+		ipnStore = newTSListenerStateStore(ctx, l, client)
+	}
 	srv := &tsnet.Server{
 		Dir:           dir,
-		Store:         newTSListenerStateStore(ctx, l, client),
+		Store:         ipnStore,
 		Hostname:      l.Settings.Hostname.Value,
 		Ephemeral:     l.Settings.Ephemeral.Value,
 		AuthKey:       l.Settings.AuthKey.Value,

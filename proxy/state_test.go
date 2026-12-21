@@ -35,7 +35,7 @@ func TestNewProxyStateFromConfig_IdentityProviderResolver(t *testing.T) {
 	newState := func(t *testing.T, previous *proxyState, opts *config.Options) *proxyState {
 		t.Helper()
 		state, err := newProxyStateFromConfig(t.Context(), previous, noop.NewTracerProvider(),
-			config.New(opts), new(grpc.CachedOutboundGRPClientConn))
+			config.New(opts), new(grpc.CachedOutboundGRPClientConn), nil)
 		require.NoError(t, err)
 		return state
 	}

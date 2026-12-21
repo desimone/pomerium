@@ -3,7 +3,9 @@ package authorize
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"time"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
@@ -14,7 +16,9 @@ import (
 	"github.com/pomerium/pomerium/authorize/evaluator"
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
+	"github.com/pomerium/pomerium/pkg/grpc/session"
 	"github.com/pomerium/pomerium/pkg/ssh"
 	"github.com/pomerium/pomerium/pkg/storage"
 )
@@ -93,18 +97,107 @@ func (a *Authorize) ServeChannel(stream extensions_ssh.StreamManagement_ServeCha
 	return handler.ServeChannel(stream, &typedMd)
 }
 
-func (a *Authorize) EvaluateSSH(ctx context.Context, streamID uint64, req ssh.AuthRequest, initialAuthComplete bool) (*evaluator.Result, error) {
-	ctx = a.withQuerierForCheckRequest(ctx)
+func (a *Authorize) resolveSSHSessionStateCAS(ctx context.Context, sessionBindingID string) (*session.SessionBinding, *session.Session, error) {
+	if a.stateStore == nil || a.sessions == nil {
+		return nil, nil, status.Error(codes.FailedPrecondition, "statecas SSH store not configured")
+	}
+	bCtx, bCancel := context.WithTimeout(ctx, 2*time.Second)
+	sb, err := (&statecas.SSHBindingStore{Store: a.stateStore}).GetSessionBinding(bCtx, sessionBindingID)
+	bCancel()
+	if err != nil {
+		if errors.Is(err, statecas.ErrNotFound) || errors.Is(err, statecas.ErrSessionRevoked) {
+			return nil, nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, nil, status.Errorf(codes.Unavailable, "ssh session binding unavailable: %v", err)
+	}
+	if sb.GetProtocol() != "" && sb.GetProtocol() != session.ProtocolSSH {
+		return nil, nil, status.Error(codes.Internal, "invalid protocol")
+	}
+	sCtx, sCancel := context.WithTimeout(ctx, 2*time.Second)
+	view, err := a.sessions.ByID(sCtx, sb.GetSessionId(), 1)
+	sCancel()
+	if err != nil {
+		if errors.Is(err, statecas.ErrNotFound) || errors.Is(err, statecas.ErrSessionRevoked) || errors.Is(err, statecas.ErrReauthRequired) {
+			return nil, nil, status.Error(codes.NotFound, err.Error())
+		}
+		return nil, nil, status.Errorf(codes.Unavailable, "ssh session unavailable: %v", err)
+	}
+	return sb, view.Session, nil
+}
 
+func (a *Authorize) withSSHSessionQuerier(
+	ctx context.Context,
+	req ssh.AuthRequest,
+	evalreq *evaluator.Request,
+) (context.Context, sessionOrServiceAccount, bool, error) {
+	if a.sessions == nil || a.stateStore == nil {
+		return a.withQuerierForCheckRequest(ctx), nil, false, nil
+	}
+	emptyQuerier := func() context.Context {
+		return storage.WithQuerier(ctx, &evaluator.SnapshotQuerier{Devices: a.devices, Records: a.records})
+	}
+	if req.SessionBindingID == "" || req.SessionID == "" {
+		evalreq.Session.ID = ""
+		return emptyQuerier(), nil, true, nil
+	}
+
+	bCtx, bCancel := context.WithTimeout(ctx, 2*time.Second)
+	sb, berr := (&statecas.SSHBindingStore{Store: a.stateStore}).GetSessionBinding(bCtx, req.SessionBindingID)
+	bCancel()
+	if berr != nil {
+		if errors.Is(berr, statecas.ErrNotFound) || errors.Is(berr, statecas.ErrSessionRevoked) {
+			evalreq.Session.ID = ""
+			return emptyQuerier(), nil, true, nil
+		}
+		return ctx, nil, true, fmt.Errorf("ssh session binding lookup failed: %w", berr)
+	}
+	if sb.GetSessionId() != req.SessionID {
+		evalreq.Session.ID = ""
+		return emptyQuerier(), nil, true, nil
+	}
+
+	sCtx, sCancel := context.WithTimeout(ctx, 2*time.Second)
+	view, serr := a.sessions.ByID(sCtx, req.SessionID, 1)
+	sCancel()
+	if serr != nil {
+		if errors.Is(serr, statecas.ErrNotFound) || errors.Is(serr, statecas.ErrSessionRevoked) || errors.Is(serr, statecas.ErrReauthRequired) {
+			evalreq.Session.ID = ""
+			return emptyQuerier(), nil, true, nil
+		}
+		return ctx, nil, true, fmt.Errorf("ssh session lookup failed: %w", serr)
+	}
+
+	return storage.WithQuerier(ctx, &evaluator.SnapshotQuerier{
+		Session:         view.Session,
+		User:            view.User,
+		SessionDeadline: view.Deadline,
+		Devices:         a.devices,
+		Records:         a.records,
+	}), view.Session, true, nil
+}
+
+func (a *Authorize) EvaluateSSH(ctx context.Context, streamID uint64, req ssh.AuthRequest, initialAuthComplete bool) (*evaluator.Result, error) {
 	evalreq := baseEvaluatorRequestFromSSHRequest(req)
 
+	var (
+		stateCASSess sessionOrServiceAccount
+		usedStateCAS bool
+		err          error
+	)
+	ctx, stateCASSess, usedStateCAS, err = a.withSSHSessionQuerier(ctx, req, evalreq)
+	if err != nil {
+		log.Ctx(ctx).Error().Err(err).Msg("EvaluateSSH: fail-closed statecas lookup error")
+		return nil, err
+	}
+
+	state := a.state.Load()
 	if req.Hostname == "" {
 		evalreq.IsInternal = true
 	} else {
-		evalreq.Policy = a.currentConfig.Load().Options.GetRouteForSSHHostname(req.Hostname)
+		evalreq.Policy = state.cfg.Options.GetRouteForSSHHostname(req.Hostname)
 	}
 
-	res, err := a.state.Load().evaluator.Evaluate(ctx, evalreq)
+	res, err := state.evaluator.Evaluate(ctx, evalreq)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("EvaluateSSH: error during OPA evaluation")
 		return nil, err
@@ -124,18 +217,31 @@ func (a *Authorize) EvaluateSSH(ctx context.Context, streamID uint64, req ssh.Au
 
 	skipLogging := req.LogOnlyIfDenied && allowed
 	if !skipLogging {
-		a.fetchSessionAndLogAuthorizeCheck(ctx, zerolog.InfoLevel, req.SessionID, evalreq, res)
+		if usedStateCAS {
+			a.logAuthorizeCheck(ctx, zerolog.InfoLevel, evalreq, res, stateCASSess)
+		} else {
+			a.fetchSessionAndLogAuthorizeCheck(ctx, zerolog.InfoLevel, req.SessionID, evalreq, res)
+		}
 	}
 
 	return res, nil
 }
 
 func (a *Authorize) EvaluateUpstreamTunnel(ctx context.Context, req ssh.AuthRequest, route *config.Policy) (*evaluator.Result, error) {
-	ctx = a.withQuerierForCheckRequest(ctx)
-
 	evalreq := baseEvaluatorRequestFromSSHRequest(req)
 	evalreq.Policy = route
 	evalreq.SSH.EvalMode = evaluator.EvalModeReverseTunnel
+
+	var (
+		stateCASSess sessionOrServiceAccount
+		usedStateCAS bool
+		err          error
+	)
+	ctx, stateCASSess, usedStateCAS, err = a.withSSHSessionQuerier(ctx, req, evalreq)
+	if err != nil {
+		log.Ctx(ctx).Error().Err(err).Msg("EvaluateUpstreamTunnel: fail-closed statecas lookup error")
+		return nil, err
+	}
 
 	res, err := a.state.Load().evaluator.Evaluate(ctx, evalreq)
 	if err != nil {
@@ -143,12 +249,19 @@ func (a *Authorize) EvaluateUpstreamTunnel(ctx context.Context, req ssh.AuthRequ
 		return nil, err
 	}
 
-	a.fetchSessionAndLogAuthorizeCheck(ctx, zerolog.DebugLevel, req.SessionID, evalreq, res)
+	if usedStateCAS {
+		a.logAuthorizeCheck(ctx, zerolog.DebugLevel, evalreq, res, stateCASSess)
+	} else {
+		a.fetchSessionAndLogAuthorizeCheck(ctx, zerolog.DebugLevel, req.SessionID, evalreq, res)
+	}
 
 	return res, nil
 }
 
 func (a *Authorize) InvalidateCacheForRecords(ctx context.Context, records ...*databroker.Record) {
+	if st := a.state.Load(); st != nil && st.cfg != nil && st.cfg.Options.LegacyDataBrokerDisabled() {
+		return
+	}
 	storage.InvalidateCacheForDataBrokerRecords(a.withQuerierForCheckRequest(ctx), records...)
 }
 

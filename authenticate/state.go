@@ -144,7 +144,10 @@ func newAuthenticateStateFromConfig(
 			outboundGrpcConn,
 		)
 	} else {
-		opts := []authenticateflow.StatefulFlowOption{}
+		opts := []authenticateflow.StatefulFlowOption{
+			authenticateflow.WithSessionCache(authenticateConfig.sessions),
+			authenticateflow.WithStateStore(authenticateConfig.stateStore),
+		}
 		if authenticateConfig.sshSignHandler != nil {
 			opts = append(opts, authenticateflow.WithSSHSignInHandler(authenticateConfig.sshSignHandler))
 		}

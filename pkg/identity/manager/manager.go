@@ -4,12 +4,17 @@ package manager
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/rs/zerolog"
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -27,6 +32,8 @@ import (
 	metrics_ids "github.com/pomerium/pomerium/pkg/metrics"
 	"github.com/pomerium/pomerium/pkg/storage"
 )
+
+const saveTokenTimeout = 5 * time.Minute
 
 // Authenticator is an identity.Provider with only the methods needed by the manager.
 type Authenticator interface {
@@ -241,6 +248,7 @@ func (mgr *Manager) refreshSession(ctx context.Context, sessionID string) {
 		return
 	}
 
+	previous := clone(s)
 	newToken, err := authenticator.Refresh(ctx, FromOAuthToken(s.OauthToken), NewSessionUnmarshaler(s))
 	metrics.RecordIdentityManagerSessionRefresh(ctx, err)
 	mgr.recordLastError(metrics_ids.IdentityManagerLastSessionRefreshError, err)
@@ -260,7 +268,24 @@ func (mgr *Manager) refreshSession(ctx context.Context, sessionID string) {
 	}
 	s.OauthToken = ToOAuthToken(newToken)
 
-	err = authenticator.UpdateUserInfo(ctx, FromOAuthToken(s.OauthToken), newMultiUnmarshaler(newUserUnmarshaler(u), NewSessionUnmarshaler(s)))
+	if !mgr.refreshUserInfo(ctx, authenticator, s, u, "oauth_token", "id_token") {
+		// save the new token, and keep the claims until the provider answers
+		previous.OauthToken, previous.IdToken = s.OauthToken, s.IdToken
+		mgr.updateSession(ctx, previous, "oauth_token", "id_token")
+	}
+}
+
+// refreshUserInfo replaces the user info claims of the session, and saves them
+// with the other given session fields. It returns false if the provider did not
+// answer.
+func (mgr *Manager) refreshUserInfo(
+	ctx context.Context, authenticator Authenticator,
+	s *session.Session, u *user.User, sessionFields ...string,
+) bool {
+	info, err := GetUserInfo(ctx, authenticator, s.OauthToken)
+	if err == nil {
+		err = info.Apply(s, u)
+	}
 	metrics.RecordIdentityManagerUserRefresh(ctx, err)
 	mgr.recordLastError(metrics_ids.IdentityManagerLastUserRefreshError, err)
 	if oidc.IsTemporaryError(err) {
@@ -268,20 +293,21 @@ func (mgr *Manager) refreshSession(ctx context.Context, sessionID string) {
 			Str("user-id", s.GetUserId()).
 			Str("session-id", s.GetId()).
 			Msg("failed to update user info")
-		return
+		return false
 	} else if err != nil {
 		log.Ctx(ctx).Error().Err(err).
 			Str("user-id", s.GetUserId()).
 			Str("session-id", s.GetId()).
 			Msg("failed to update user info, deleting session")
-		mgr.deleteSession(ctx, sessionID)
-		return
+		mgr.deleteSession(ctx, s.GetId())
+		return true
 	}
 
-	mgr.updateSession(ctx, s)
+	mgr.updateSession(ctx, s, append(sessionFields, "claims", "user_info_claim_keys", "user_info_checked_at")...)
 	if u != nil {
 		mgr.updateUser(ctx, u)
 	}
+	return true
 }
 
 func (mgr *Manager) updateUserInfo(ctx context.Context, userID string) {
@@ -311,25 +337,7 @@ func (mgr *Manager) updateUserInfo(ctx context.Context, userID string) {
 			continue
 		}
 
-		err = authenticator.UpdateUserInfo(ctx, FromOAuthToken(s.GetOauthToken()), newUserUnmarshaler(u))
-		metrics.RecordIdentityManagerUserRefresh(ctx, err)
-		mgr.recordLastError(metrics_ids.IdentityManagerLastUserRefreshError, err)
-		if oidc.IsTemporaryError(err) {
-			log.Ctx(ctx).Error().Err(err).
-				Str("user-id", s.GetUserId()).
-				Str("session-id", s.GetId()).
-				Msg("failed to update user info")
-			continue
-		} else if err != nil {
-			log.Ctx(ctx).Error().Err(err).
-				Str("user-id", s.GetUserId()).
-				Str("session-id", s.GetId()).
-				Msg("failed to update user info, deleting session")
-			mgr.deleteSession(ctx, s.GetId())
-			continue
-		}
-
-		mgr.updateUser(ctx, u)
+		mgr.refreshUserInfo(ctx, authenticator, s, u)
 	}
 }
 
@@ -355,13 +363,13 @@ func (mgr *Manager) deleteSession(ctx context.Context, sessionID string) {
 	}
 }
 
-func (mgr *Manager) updateSession(ctx context.Context, s *session.Session) {
+func (mgr *Manager) updateSession(ctx context.Context, s *session.Session, fields ...string) {
 	log.Ctx(ctx).Debug().
 		Str("user-id", s.GetUserId()).
 		Str("session-id", s.GetId()).
 		Msg("updating session")
 
-	fm, err := fieldmaskpb.New(s, "oauth_token", "id_token", "claims")
+	fm, err := fieldmaskpb.New(s, fields...)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).
 			Str("user-id", s.GetUserId()).
@@ -370,7 +378,22 @@ func (mgr *Manager) updateSession(ctx context.Context, s *session.Session) {
 		return
 	}
 
-	_, err = session.Patch(ctx, mgr.cfg.Load().dataBrokerClient, s, fm)
+	patch := func() error {
+		_, err := session.Patch(ctx, mgr.cfg.Load().dataBrokerClient, s, fm)
+		if status.Code(err) != codes.Unavailable && status.Code(err) != codes.DeadlineExceeded {
+			return backoff.Permanent(err)
+		}
+		return err
+	}
+	if slices.Contains(fields, "oauth_token") {
+		// The provider can refuse the previous refresh token from now on, so a
+		// failure must not lose the new one, even if the lease ends.
+		ctx = context.WithoutCancel(ctx)
+		err = backoff.Retry(patch, backoff.NewExponentialBackOff(
+			backoff.WithMaxInterval(time.Second), backoff.WithMaxElapsedTime(saveTokenTimeout)))
+	} else {
+		err = patch()
+	}
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).
 			Str("user-id", s.GetUserId()).

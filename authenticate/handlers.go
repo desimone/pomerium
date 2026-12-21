@@ -3,6 +3,7 @@ package authenticate
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/middleware"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
 	"github.com/pomerium/pomerium/pkg/endpoints"
@@ -48,6 +50,7 @@ func (a *Authenticate) Mount(r *mux.Router) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == endpoints.PathPomeriumVerifyAccessToken ||
 				r.URL.Path == endpoints.PathPomeriumVerifyIdentityToken ||
+				r.URL.Path == endpoints.PathPomeriumBackchannelLogout ||
 				r.URL.Path == endpoints.PathAuthenticateCallback { // protected by separate CSRF token
 				r = csrf.UnsafeSkipCheck(r)
 			}
@@ -92,6 +95,7 @@ func (a *Authenticate) mountDashboard(r *mux.Router) {
 	// routes that don't need a session:
 	sr.Path("/" + endpoints.SubPathSignOut).Handler(httputil.HandlerFunc(a.SignOut))
 	sr.Path("/" + endpoints.SubPathSignedOut).Handler(httputil.HandlerFunc(a.signedOut)).Methods(http.MethodGet)
+	sr.Path("/" + endpoints.SubPathBackchannelLogout).Handler(httputil.HandlerFunc(a.BackchannelLogout)).Methods(http.MethodPost)
 	sr.Path("/" + endpoints.SubPathVerifyAccessToken).Handler(httputil.HandlerFunc(a.verifyAccessToken)).Methods(http.MethodPost)
 	sr.Path("/" + endpoints.SubPathVerifyIdentityToken).Handler(httputil.HandlerFunc(a.verifyIdentityToken)).Methods(http.MethodPost)
 
@@ -158,6 +162,12 @@ func (a *Authenticate) VerifySession(next http.Handler) http.Handler {
 		}
 
 		if err := state.flow.VerifySession(ctx, r, h); err != nil {
+			if a.cfg.sessions != nil &&
+				!errors.Is(err, statecas.ErrNotFound) &&
+				!errors.Is(err, statecas.ErrSessionRevoked) &&
+				!errors.Is(err, statecas.ErrSessionExpired) {
+				return httputil.NewError(http.StatusServiceUnavailable, err)
+			}
 			log.FromRequest(r).Info().
 				Err(err).
 				Str("idp-id", idpID).

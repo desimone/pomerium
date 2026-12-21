@@ -64,15 +64,14 @@ func Test_getEvaluatorRequest(t *testing.T) {
 	t.Parallel()
 
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(&config.Options{
+	a.state.Store(&authorizeState{cfg: config.New(&config.Options{
 		Policies: []config.Policy{{
 			From: "https://example.com",
 			SubPolicies: []config.SubPolicy{{
 				Rego: []string{"allow = true"},
 			}},
 		}},
-	}))
-	a.state.Store(new(authorizeState))
+	})})
 
 	actual, err := a.getEvaluatorRequestFromCheckRequest(t.Context(),
 		&envoy_service_auth_v3.CheckRequest{
@@ -106,7 +105,7 @@ func Test_getEvaluatorRequest(t *testing.T) {
 	)
 	require.NoError(t, err)
 	expect := &evaluator.Request{
-		Policy: &a.currentConfig.Load().Options.Policies[0],
+		Policy: &a.state.Load().cfg.Options.Policies[0],
 		HTTP: evaluator.RequestHTTP{
 			Method:   http.MethodGet,
 			Host:     "example.com",
@@ -135,15 +134,14 @@ func Test_getEvaluatorRequestWithPortInHostHeader(t *testing.T) {
 	t.Parallel()
 
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(&config.Options{
+	a.state.Store(&authorizeState{cfg: config.New(&config.Options{
 		Policies: []config.Policy{{
 			From: "https://example.com",
 			SubPolicies: []config.SubPolicy{{
 				Rego: []string{"allow = true"},
 			}},
 		}},
-	}))
-	a.state.Store(new(authorizeState))
+	})})
 
 	actual, err := a.getEvaluatorRequestFromCheckRequest(t.Context(),
 		&envoy_service_auth_v3.CheckRequest{
@@ -166,7 +164,7 @@ func Test_getEvaluatorRequestWithPortInHostHeader(t *testing.T) {
 		})
 	require.NoError(t, err)
 	expect := &evaluator.Request{
-		Policy:  &a.currentConfig.Load().Options.Policies[0],
+		Policy:  &a.state.Load().cfg.Options.Policies[0],
 		Session: evaluator.RequestSession{},
 		HTTP: evaluator.RequestHTTP{
 			Method:   http.MethodGet,
@@ -193,7 +191,7 @@ func Test_getEvaluatorRequestMCPBody(t *testing.T) {
 
 	maxRequestBytes := uint32(128)
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(&config.Options{
+	a.state.Store(&authorizeState{cfg: config.New(&config.Options{
 		Policies: []config.Policy{{
 			ID:   "mcp",
 			From: "https://mcp.example.com",
@@ -201,8 +199,7 @@ func Test_getEvaluatorRequestMCPBody(t *testing.T) {
 				Server: &config.MCPServer{MaxRequestBytes: &maxRequestBytes},
 			},
 		}},
-	}))
-	a.state.Store(new(authorizeState))
+	})})
 
 	getEvaluatorRequest := func(body string) error {
 		_, err := a.getEvaluatorRequestFromCheckRequest(t.Context(),
@@ -346,7 +343,7 @@ func TestCheckRejectsMCPRequest(t *testing.T) {
 			maps.Copy(headers, tc.headers)
 			res, err := a.Check(ctx, &envoy_service_auth_v3.CheckRequest{
 				Attributes: &envoy_service_auth_v3.AttributeContext{
-					ContextExtensions: envoyconfig.MakeExtAuthzContextExtensions(false, routeID, 0),
+					ContextExtensions: envoyconfig.MakeExtAuthzContextExtensions(false, routeID, policy.Checksum()),
 					Request: &envoy_service_auth_v3.AttributeContext_Request{
 						Http: &envoy_service_auth_v3.AttributeContext_HttpRequest{
 							Method:  tc.method,

@@ -47,6 +47,11 @@ func (transport *userInfoRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 	}
 	defer res.Body.Close()
 
+	if isTemporaryStatus(res.StatusCode) {
+		// the oidc library does not return the status, but returns this error as a *url.Error
+		return nil, fmt.Errorf("unexpected status: %s", res.Status)
+	}
+
 	bs, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err

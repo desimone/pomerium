@@ -36,11 +36,25 @@ builds:
       - -s -w
       - -X github.com/pomerium/pomerium/internal/version.officialBuild=1
 
+  - id: pomerium-migrate
+    main: ./cmd/pomerium-migrate
+    binary: pomerium-migrate
+    goarch:
+      - amd64
+      - arm64
+    goos:
+      - linux
+
+    ldflags:
+      - -s -w
+      - -X github.com/pomerium/pomerium/internal/version.officialBuild=1
+
 archives:
   - name_template: "{{ .ProjectName }}-{{ .Os }}-{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}"
     id: pomerium
     ids:
       - pomerium
+      - pomerium-migrate
     files:
       - src: licenses/POMERIUM-COMMUNITY-LICENSE-1.0.txt
         dst: LICENSE
@@ -76,6 +90,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:amd64-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: &license_files
       - licenses/POMERIUM-COMMUNITY-LICENSE-1.0.txt
     build_flag_templates:
@@ -96,6 +113,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:nonroot-amd64-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-nonroot
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -115,6 +135,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:debug-amd64-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-debug
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -134,6 +157,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:debug-nonroot-amd64-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-debug-nonroot
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -154,6 +180,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:arm64v8-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -174,6 +203,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:nonroot-arm64v8-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-nonroot
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -194,6 +226,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:debug-arm64v8-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-debug
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"
@@ -214,6 +249,9 @@ dockers:
       - "us-central1-docker.pkg.dev/pomerium-public-prd/pomerium/pomerium:debug-nonroot-arm64v8-v{{ .Major }}.{{ .Minor }}"
     dockerfile: .github/Dockerfile-release-debug-nonroot
     use: buildx
+    ids:
+      - pomerium
+      - pomerium-migrate
     extra_files: *license_files
     build_flag_templates:
       - "--pull"

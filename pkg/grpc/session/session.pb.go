@@ -285,8 +285,12 @@ type Session struct {
 	RefreshDisabled      bool                           `protobuf:"varint,19,opt,name=refresh_disabled,json=refreshDisabled,proto3" json:"refresh_disabled,omitempty"`
 	IdpId                string                         `protobuf:"bytes,20,opt,name=idp_id,json=idpId,proto3" json:"idp_id,omitempty"`
 	ImpersonateSessionId *string                        `protobuf:"bytes,15,opt,name=impersonate_session_id,json=impersonateSessionId,proto3,oneof" json:"impersonate_session_id,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Flattened keys supplied by UserInfo, replaced together on its next response.
+	UserInfoClaimKeys []string `protobuf:"bytes,21,rep,name=user_info_claim_keys,json=userInfoClaimKeys,proto3" json:"user_info_claim_keys,omitempty"`
+	// When Core started the last user info request that the provider answered.
+	UserInfoCheckedAt *timestamppb.Timestamp `protobuf:"bytes,22,opt,name=user_info_checked_at,json=userInfoCheckedAt,proto3" json:"user_info_checked_at,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Session) Reset() {
@@ -415,6 +419,20 @@ func (x *Session) GetImpersonateSessionId() string {
 		return *x.ImpersonateSessionId
 	}
 	return ""
+}
+
+func (x *Session) GetUserInfoClaimKeys() []string {
+	if x != nil {
+		return x.UserInfoClaimKeys
+	}
+	return nil
+}
+
+func (x *Session) GetUserInfoCheckedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UserInfoCheckedAt
+	}
+	return nil
 }
 
 // A SessionBindingRequest represents an in-flight request to associate a
@@ -1059,7 +1077,7 @@ const file_session_proto_rawDesc = "" +
 	"token_type\x18\x02 \x01(\tR\ttokenType\x129\n" +
 	"\n" +
 	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12#\n" +
-	"\rrefresh_token\x18\x04 \x01(\tR\frefreshToken\"\xfd\x06\n" +
+	"\rrefresh_token\x18\x04 \x01(\tR\frefreshToken\"\xfb\a\n" +
 	"\aSession\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x17\n" +
@@ -1078,7 +1096,9 @@ const file_session_proto_rawDesc = "" +
 	" \x03(\tR\baudience\x12)\n" +
 	"\x10refresh_disabled\x18\x13 \x01(\bR\x0frefreshDisabled\x12\x15\n" +
 	"\x06idp_id\x18\x14 \x01(\tR\x05idpId\x129\n" +
-	"\x16impersonate_session_id\x18\x0f \x01(\tH\x00R\x14impersonateSessionId\x88\x01\x01\x1a\x87\x01\n" +
+	"\x16impersonate_session_id\x18\x0f \x01(\tH\x00R\x14impersonateSessionId\x88\x01\x01\x12/\n" +
+	"\x14user_info_claim_keys\x18\x15 \x03(\tR\x11userInfoClaimKeys\x12K\n" +
+	"\x14user_info_checked_at\x18\x16 \x01(\v2\x1a.google.protobuf.TimestampR\x11userInfoCheckedAt\x1a\x87\x01\n" +
 	"\x10DeviceCredential\x12\x17\n" +
 	"\atype_id\x18\x01 \x01(\tR\x06typeId\x12:\n" +
 	"\vunavailable\x18\x02 \x01(\v2\x16.google.protobuf.EmptyH\x00R\vunavailable\x12\x10\n" +
@@ -1218,29 +1238,30 @@ var file_session_proto_depIdxs = []int32{
 	2,  // 7: session.Session.id_token:type_name -> session.IDToken
 	3,  // 8: session.Session.oauth_token:type_name -> session.OAuthToken
 	12, // 9: session.Session.claims:type_name -> session.Session.ClaimsEntry
-	17, // 10: session.SessionBindingRequest.created_at:type_name -> google.protobuf.Timestamp
-	17, // 11: session.SessionBindingRequest.expires_at:type_name -> google.protobuf.Timestamp
-	0,  // 12: session.SessionBindingRequest.state:type_name -> session.SessionBindingRequestState
-	13, // 13: session.SessionBindingRequest.details:type_name -> session.SessionBindingRequest.DetailsEntry
-	17, // 14: session.SessionBinding.issued_at:type_name -> google.protobuf.Timestamp
-	17, // 15: session.SessionBinding.expires_at:type_name -> google.protobuf.Timestamp
-	14, // 16: session.SessionBinding.details:type_name -> session.SessionBinding.DetailsEntry
-	15, // 17: session.IdentityBinding.details:type_name -> session.IdentityBinding.DetailsEntry
-	9,  // 18: session.StreamAccessRequest.params:type_name -> session.StreamAccessRequestParams
-	17, // 19: session.StreamAccessRequest.created_at:type_name -> google.protobuf.Timestamp
-	17, // 20: session.StreamAccessRequest.expires_at:type_name -> google.protobuf.Timestamp
-	1,  // 21: session.StreamAccessRequest.state:type_name -> session.StreamAccessRequest.State
-	16, // 22: session.StreamAccessRequest.metadata:type_name -> session.StreamAccessRequest.MetadataEntry
-	17, // 23: session.Handle.exp:type_name -> google.protobuf.Timestamp
-	17, // 24: session.Handle.nbf:type_name -> google.protobuf.Timestamp
-	17, // 25: session.Handle.iat:type_name -> google.protobuf.Timestamp
-	18, // 26: session.Session.DeviceCredential.unavailable:type_name -> google.protobuf.Empty
-	19, // 27: session.Session.ClaimsEntry.value:type_name -> google.protobuf.ListValue
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	17, // 10: session.Session.user_info_checked_at:type_name -> google.protobuf.Timestamp
+	17, // 11: session.SessionBindingRequest.created_at:type_name -> google.protobuf.Timestamp
+	17, // 12: session.SessionBindingRequest.expires_at:type_name -> google.protobuf.Timestamp
+	0,  // 13: session.SessionBindingRequest.state:type_name -> session.SessionBindingRequestState
+	13, // 14: session.SessionBindingRequest.details:type_name -> session.SessionBindingRequest.DetailsEntry
+	17, // 15: session.SessionBinding.issued_at:type_name -> google.protobuf.Timestamp
+	17, // 16: session.SessionBinding.expires_at:type_name -> google.protobuf.Timestamp
+	14, // 17: session.SessionBinding.details:type_name -> session.SessionBinding.DetailsEntry
+	15, // 18: session.IdentityBinding.details:type_name -> session.IdentityBinding.DetailsEntry
+	9,  // 19: session.StreamAccessRequest.params:type_name -> session.StreamAccessRequestParams
+	17, // 20: session.StreamAccessRequest.created_at:type_name -> google.protobuf.Timestamp
+	17, // 21: session.StreamAccessRequest.expires_at:type_name -> google.protobuf.Timestamp
+	1,  // 22: session.StreamAccessRequest.state:type_name -> session.StreamAccessRequest.State
+	16, // 23: session.StreamAccessRequest.metadata:type_name -> session.StreamAccessRequest.MetadataEntry
+	17, // 24: session.Handle.exp:type_name -> google.protobuf.Timestamp
+	17, // 25: session.Handle.nbf:type_name -> google.protobuf.Timestamp
+	17, // 26: session.Handle.iat:type_name -> google.protobuf.Timestamp
+	18, // 27: session.Session.DeviceCredential.unavailable:type_name -> google.protobuf.Empty
+	19, // 28: session.Session.ClaimsEntry.value:type_name -> google.protobuf.ListValue
+	29, // [29:29] is the sub-list for method output_type
+	29, // [29:29] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_session_proto_init() }

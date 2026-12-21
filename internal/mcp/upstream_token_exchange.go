@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
+
+	"github.com/pomerium/pomerium/internal/statecas"
 )
 
 // tokenExchangeResponse represents the JSON response from an OAuth token endpoint.
@@ -22,6 +25,7 @@ type tokenExchangeResponse struct {
 type tokenEndpointError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *tokenEndpointError) Error() string {
@@ -46,7 +50,11 @@ func exchangeToken(client *http.Client, req *http.Request) (*tokenExchangeRespon
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &tokenEndpointError{StatusCode: resp.StatusCode, Body: string(body)}
+		return nil, &tokenEndpointError{
+			StatusCode: resp.StatusCode,
+			Body:       string(body),
+			RetryAfter: statecas.ParseRetryAfter(resp.Header, time.Now().UTC()),
+		}
 	}
 
 	var tokenResp tokenExchangeResponse

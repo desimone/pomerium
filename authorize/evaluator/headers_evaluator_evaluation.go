@@ -418,8 +418,12 @@ func (e *headersEvaluatorEvaluation) getJWTPayloadIAT() int64 {
 	return e.now.Unix()
 }
 
-func (e *headersEvaluatorEvaluation) getJWTPayloadExp() int64 {
-	return e.now.Add(5 * time.Minute).Unix()
+func (e *headersEvaluatorEvaluation) getJWTPayloadExp(ctx context.Context) int64 {
+	exp := e.now.Add(5 * time.Minute)
+	if capTime, ok := assertionDeadlineFromContext(ctx); ok && capTime.Before(exp) {
+		exp = capTime
+	}
+	return exp.Unix()
 }
 
 func (e *headersEvaluatorEvaluation) getJWTPayloadSub(ctx context.Context) string {
@@ -556,7 +560,7 @@ func (e *headersEvaluatorEvaluation) getJWTPayload(ctx context.Context) (map[str
 		"aud":    e.getJWTPayloadAud(),
 		"jti":    e.getJWTPayloadJTI(),
 		"iat":    e.getJWTPayloadIAT(),
-		"exp":    e.getJWTPayloadExp(),
+		"exp":    e.getJWTPayloadExp(ctx),
 		"sub":    e.getJWTPayloadSub(ctx),
 		"user":   e.getJWTPayloadUser(ctx),
 		"email":  e.getJWTPayloadEmail(ctx),

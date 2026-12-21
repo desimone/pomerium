@@ -22,6 +22,12 @@ import (
 const maxEvents = 50
 
 func (srv *Server) storeEvent(ctx context.Context, evt proto.Message) error {
+	if cfg := srv.currentConfig.Load(); cfg != nil && cfg.Options.LegacyDataBrokerDisabled() {
+		log.Ctx(ctx).Info().
+			Str("event-type", protoutil.GetTypeURL(evt)).
+			Msg("controlplane: event logged directly (legacy databroker disabled)")
+		return nil
+	}
 	data := protoutil.NewAny(evt)
 
 	client, err := srv.getDataBrokerClient(ctx)

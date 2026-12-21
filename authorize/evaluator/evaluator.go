@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	envoy_service_auth_v3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
@@ -32,6 +33,7 @@ import (
 	configpb "github.com/pomerium/pomerium/pkg/grpc/config"
 	"github.com/pomerium/pomerium/pkg/logfields"
 	"github.com/pomerium/pomerium/pkg/policy/criteria"
+	"github.com/pomerium/pomerium/pkg/storage"
 	"github.com/pomerium/pomerium/pkg/telemetry/trace"
 )
 
@@ -178,12 +180,13 @@ type Evaluator struct {
 	evaluationCount, allowCount, denyCount metric.Int64Counter
 	evaluationDuration                     metric.Int64Histogram
 
-	store                 *store.Store
-	policyEvaluators      map[string]*PolicyEvaluator
-	headersEvaluators     *HeadersEvaluator
-	clientCA              []byte
-	clientCRL             []byte
-	clientCertConstraints ClientCertConstraints
+	store                      *store.Store
+	policyEvaluators           map[string]*PolicyEvaluator
+	headersEvaluators          *HeadersEvaluator
+	clientCA                   []byte
+	clientCRL                  []byte
+	clientCertConstraints      ClientCertConstraints
+	defaultPassIdentityHeaders bool
 
 	cfgCacheKey uint64
 }
@@ -213,11 +216,12 @@ func New(
 			metric.WithDescription("Duration of evaluation."),
 			metric.WithUnit("ms")),
 
-		store:                 store,
-		clientCA:              cfg.ClientCA,
-		clientCRL:             cfg.ClientCRL,
-		clientCertConstraints: cfg.ClientCertConstraints,
-		cfgCacheKey:           cfg.cacheKey(),
+		store:                      store,
+		clientCA:                   cfg.ClientCA,
+		clientCRL:                  cfg.ClientCRL,
+		clientCertConstraints:      cfg.ClientCertConstraints,
+		defaultPassIdentityHeaders: cfg.PassIdentityHeaders != nil && *cfg.PassIdentityHeaders,
+		cfgCacheKey:                cfg.cacheKey(),
 	}
 
 	// If there is a previous Evaluator constructed from the same settings, we
@@ -361,8 +365,16 @@ var internalPathsNeedingLogin = set.From([]string{
 	endpoints.PathPomeriumMCPRoutes,
 })
 
+// InternalPathNeedsLogin reports whether an internal /.pomerium endpoint
+// requires an authenticated session.
+func InternalPathNeedsLogin(path string) bool {
+	return internalPathsNeedingLogin.Contains(path) ||
+		path == endpoints.PathPomeriumAPIApprovals ||
+		strings.HasPrefix(path, endpoints.PathPomeriumAPIApprovals+"/")
+}
+
 func (e *Evaluator) evaluateInternal(_ context.Context, req *Request) (*PolicyResponse, error) {
-	if internalPathsNeedingLogin.Contains(req.HTTP.Path) {
+	if InternalPathNeedsLogin(req.HTTP.Path) {
 		if req.Session.ID == "" {
 			return &PolicyResponse{
 				Allow: NewRuleResult(false, criteria.ReasonUserUnauthenticated),
@@ -382,13 +394,23 @@ func (e *Evaluator) evaluatePolicy(ctx context.Context, req *Request) (*PolicyRe
 		}, nil
 	}
 
+	// Fail closed if Envoy's active route generation/checksum (from ext_authz
+	// ContextExtensions) disagrees with Authorize's loaded policy checksum
+	// (for example, when Envoy NACKed an xDS update for this changed route).
+	// Unchanged routes retain matching checksums and keep serving.
+	if req.EnvoyRouteChecksum != 0 && req.EnvoyRouteChecksum != req.Policy.Checksum() {
+		return &PolicyResponse{
+			Deny: NewRuleResult(true),
+		}, nil
+	}
+
 	id, err := req.Policy.RouteID()
 	if err != nil {
 		return nil, fmt.Errorf("authorize: error computing policy route id: %w", err)
 	}
 
 	policyEvaluator, ok := e.policyEvaluators[id]
-	if !ok {
+	if !ok || policyEvaluator.policyChecksum != req.Policy.Checksum() {
 		return &PolicyResponse{
 			Deny: NewRuleResult(true, criteria.ReasonRouteNotFound),
 		}, nil
@@ -414,10 +436,67 @@ func (e *Evaluator) evaluatePolicy(ctx context.Context, req *Request) (*PolicyRe
 	})
 }
 
+type assertionDeadlineKey struct{}
+
+func withAssertionDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if deadline.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, assertionDeadlineKey{}, deadline)
+}
+
+func assertionDeadlineFromContext(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(assertionDeadlineKey{}).(time.Time)
+	return t, ok && !t.IsZero()
+}
+
+func (e *Evaluator) routeEmitsTrustedDirectoryHeaders(p *config.Policy) bool {
+	if p == nil {
+		return false
+	}
+	passID := e.defaultPassIdentityHeaders
+	if p.PassIdentityHeaders != nil {
+		passID = *p.PassIdentityHeaders
+	}
+	if passID {
+		return true
+	}
+	for _, v := range p.SetRequestHeaders {
+		if strings.Contains(v, "pomerium.jwt") {
+			return true
+		}
+	}
+	if tok, err := p.GetKubernetesServiceAccountToken(); err == nil && tok != "" {
+		return true
+	}
+	return false
+}
+
 func (e *Evaluator) evaluateHeaders(ctx context.Context, req *Request) (*HeadersResponse, error) {
+	emitsTrustedDirHeaders := e.routeEmitsTrustedDirectoryHeaders(req.Policy)
+	if sq, ok := storage.GetQuerier(ctx).(*SnapshotQuerier); ok {
+		usesGroups := emitsTrustedDirHeaders
+		if !usesGroups && req.Policy != nil {
+			if id, err := req.Policy.RouteID(); err == nil {
+				if pe, found := e.policyEvaluators[id]; found {
+					usesGroups = pe.UsesDirectoryGroups()
+				}
+			}
+		}
+		ctx = withAssertionDeadline(ctx, sq.Deadline(usesGroups))
+	}
+	var failClosedErr *atomic.Pointer[error]
+	if emitsTrustedDirHeaders {
+		ctx, failClosedErr = store.WithLookupErrorRecorder(ctx)
+	}
 	res, err := e.headersEvaluators.Evaluate(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	if failClosedErr != nil {
+		if fc := failClosedErr.Load(); fc != nil && *fc != nil {
+			return nil, *fc
+		}
 	}
 
 	carryOverJWTAssertion(res.Headers, req.HTTP.Headers)

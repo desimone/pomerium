@@ -1,9 +1,15 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
+
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/pomerium/pomerium/pkg/grpc/session"
 	"github.com/pomerium/pomerium/pkg/grpc/user"
@@ -23,32 +29,26 @@ func nextSessionRefresh(
 ) time.Time {
 	var tm time.Time
 
-	if s.GetOauthToken().GetExpiresAt() != nil {
-		expiry := s.GetOauthToken().GetExpiresAt().AsTime()
-		if s.GetOauthToken().GetExpiresAt().IsValid() && !expiry.IsZero() {
-			expiry = expiry.Add(-gracePeriod)
-			if tm.IsZero() || expiry.Before(tm) {
-				tm = expiry
-			}
+	if exp := s.GetOauthToken().GetExpiresAt(); exp.IsValid() {
+		tm = exp.AsTime()
+	}
+	if exp := s.GetIdToken().GetExpiresAt(); bool(refreshAtIDTokenExpiration) && exp.IsValid() {
+		if t := exp.AsTime(); !t.IsZero() && (tm.IsZero() || t.Before(tm)) {
+			tm = t
 		}
 	}
-
-	if refreshAtIDTokenExpiration && s.GetIdToken().GetExpiresAt() != nil {
-		expiry := s.GetIdToken().GetExpiresAt().AsTime()
-		if s.GetIdToken().GetExpiresAt().IsValid() && !expiry.IsZero() {
-			expiry = expiry.Add(-gracePeriod)
-			if tm.IsZero() || expiry.Before(tm) {
-				tm = expiry
-			}
+	if !tm.IsZero() {
+		// For short-lived tokens a fixed grace period can make a new token
+		// immediately due. Use the current issuance, not the browser login time.
+		issued := s.GetIdToken().GetIssuedAt()
+		if issued.IsValid() && tm.After(issued.AsTime()) {
+			gracePeriod = min(gracePeriod, tm.Sub(issued.AsTime())/5)
 		}
+		tm = tm.Add(-gracePeriod)
 	}
-
-	if s.GetExpiresAt() != nil {
-		expiry := s.GetExpiresAt().AsTime()
-		if s.GetExpiresAt().IsValid() && !expiry.IsZero() {
-			if tm.IsZero() || expiry.Before(tm) {
-				tm = expiry
-			}
+	if exp := s.GetExpiresAt(); exp.IsValid() {
+		if t := exp.AsTime(); !t.IsZero() && (tm.IsZero() || t.Before(tm)) {
+			tm = t
 		}
 	}
 
@@ -61,22 +61,55 @@ func nextSessionRefresh(
 	return tm
 }
 
-// a multiUnmarshaler is used as the target of the json Unmarshal function to
-// unmarshal a single JSON value into multiple destinations.
-type multiUnmarshaler []any
-
-func newMultiUnmarshaler(args ...any) *multiUnmarshaler {
-	return (*multiUnmarshaler)(&args)
+// UserInfo is an answer of the provider about a user.
+type UserInfo struct {
+	checkedAt time.Time
+	responses []json.RawMessage // some providers need more than one request
 }
 
-func (dst *multiUnmarshaler) UnmarshalJSON(data []byte) error {
-	var err error
-	for _, o := range *dst {
-		if o != nil {
-			err = errors.Join(err, json.Unmarshal(data, o))
+// GetUserInfo asks the provider about the user of the token.
+func GetUserInfo(ctx context.Context, authenticator Authenticator, token *session.OAuthToken) (*UserInfo, error) {
+	info := &UserInfo{checkedAt: time.Now()}
+	if err := authenticator.UpdateUserInfo(ctx, FromOAuthToken(token), info); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// UnmarshalJSON keeps a response.
+func (info *UserInfo) UnmarshalJSON(data []byte) error {
+	info.responses = append(info.responses, slices.Clone(data))
+	return nil
+}
+
+// Apply replaces what the previous answer said about the session and the user.
+func (info *UserInfo) Apply(s *session.Session, u *user.User) error {
+	var claims identity.FlattenedClaims
+	for _, response := range info.responses {
+		if err := errors.Join(json.Unmarshal(response, &claims), json.Unmarshal(response, newUserUnmarshaler(u))); err != nil {
+			return err
 		}
 	}
-	return err
+	if claims != nil { // the provider has user info
+		for _, key := range s.UserInfoClaimKeys {
+			delete(s.Claims, key)
+			if _, ok := claims[key]; !ok && u != nil {
+				switch key {
+				case "email":
+					u.Email = ""
+				case "name":
+					u.Name = ""
+				}
+			}
+		}
+		s.UserInfoClaimKeys = slices.Sorted(maps.Keys(claims))
+		s.AddClaims(claims)
+	}
+	s.UserInfoCheckedAt = timestamppb.New(info.checkedAt)
+	if u != nil {
+		u.Claims = maps.Clone(s.GetClaims())
+	}
+	return nil
 }
 
 // SessionUnmarshaler wraps a session and implements json.Unmarshaler
@@ -90,24 +123,30 @@ func NewSessionUnmarshaler(s *session.Session) *SessionUnmarshaler {
 	return &SessionUnmarshaler{Session: s}
 }
 
+// UnmarshalJSON replaces the claims of the session with those of a new ID token.
 func (dst *SessionUnmarshaler) UnmarshalJSON(data []byte) error {
 	if dst.Session == nil {
 		return nil
 	}
 
-	var raw map[string]json.RawMessage
-	err := json.Unmarshal(data, &raw)
+	var claims identity.FlattenedClaims
+	err := json.Unmarshal(data, &claims)
 	if err != nil {
 		return err
 	}
 
 	// To preserve existing behavior: filter out claims not related to user info.
-	delete(raw, "iss")
-	delete(raw, "sub")
-	delete(raw, "exp")
-	delete(raw, "iat")
+	delete(claims, "iss")
+	delete(claims, "sub")
+	delete(claims, "exp")
+	delete(claims, "iat")
 
-	dst.Session.AddClaims(identity.NewClaimsFromRaw(raw).Flatten())
+	maps.DeleteFunc(dst.Claims, func(key string, _ *structpb.ListValue) bool {
+		// these describe the original sign-in, and a refreshed ID token can omit them
+		return !slices.Contains([]string{"iss", "sub", "exp", "iat", "acr", "amr", "auth_time"}, key)
+	})
+	dst.AddClaims(claims)
+	dst.UserInfoClaimKeys = nil
 
 	return nil
 }

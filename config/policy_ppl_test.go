@@ -160,10 +160,7 @@ else := [false, {"user-unauthenticated"}]
 claim_0 := [true, {"claim-ok"}] if {
 	rule_path := "family_name"
 	session := get_session(input.session.id)
-	session_claims := object.get(session, "claims", {})
-	user := get_user(session)
-	user_claims := object.get(user, "claims", {})
-	all_claims := object.union(session_claims, user_claims)
+	all_claims := get_claims(session)
 	values := object_get(all_claims, rule_path, [])
 	count([true | some v; v = values[_0]; v == "Smith"]) > 0
 }
@@ -178,10 +175,7 @@ else := [false, {"user-unauthenticated"}]
 claim_1 := [true, {"claim-ok"}] if {
 	rule_path := "family_name"
 	session := get_session(input.session.id)
-	session_claims := object.get(session, "claims", {})
-	user := get_user(session)
-	user_claims := object.get(user, "claims", {})
-	all_claims := object.union(session_claims, user_claims)
+	all_claims := get_claims(session)
 	values := object_get(all_claims, rule_path, [])
 	count([true | some v; v = values[_0]; v == "Jones"]) > 0
 }
@@ -196,10 +190,7 @@ else := [false, {"user-unauthenticated"}]
 claim_2 := [true, {"claim-ok"}] if {
 	rule_path := "given_name"
 	session := get_session(input.session.id)
-	session_claims := object.get(session, "claims", {})
-	user := get_user(session)
-	user_claims := object.get(user, "claims", {})
-	all_claims := object.union(session_claims, user_claims)
+	all_claims := get_claims(session)
 	values := object_get(all_claims, rule_path, [])
 	count([true | some v; v = values[_0]; v == "John"]) > 0
 }
@@ -214,10 +205,7 @@ else := [false, {"user-unauthenticated"}]
 claim_3 := [true, {"claim-ok"}] if {
 	rule_path := "timezone"
 	session := get_session(input.session.id)
-	session_claims := object.get(session, "claims", {})
-	user := get_user(session)
-	user_claims := object.get(user, "claims", {})
-	all_claims := object.union(session_claims, user_claims)
+	all_claims := get_claims(session)
 	values := object_get(all_claims, rule_path, [])
 	count([true | some v; v = values[_0]; v == "EST"]) > 0
 }
@@ -494,6 +482,15 @@ get_directory_user(session) := v if {
 }
 
 else := {}
+
+get_claims(session) := object.get(session, "claims", {}) if {
+	object.get(session, "idp_id", "") != ""
+}
+
+else := object.union(session_claims, user_claims) if {
+	session_claims := object.get(session, "claims", {})
+	user_claims := object.get(get_user(session), "claims", {})
+}
 
 get_user_email(session, user, directory_user) := v if {
 	v = object.get(directory_user, "email", "")

@@ -3,6 +3,7 @@ package oidc
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"golang.org/x/oauth2"
 )
@@ -14,14 +15,27 @@ func Refresh(ctx context.Context, cfg *oauth2.Config, t *oauth2.Token) (*oauth2.
 		return nil, ErrMissingRefreshToken
 	}
 
-	// Note: the TokenSource returned by oauth2.Config has its own threshold
-	// for determining when to attempt a refresh. In order to force a refresh
-	// we can remove the current AccessToken.
-	t = &oauth2.Token{
-		TokenType:    t.TokenType,
-		RefreshToken: t.RefreshToken,
+	// AutoDetect retries failed exchanges with the same refresh token using a
+	// second client authentication method. The first request may have already
+	// consumed a rotating refresh token.
+	oa := oauth2.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, Endpoint: cfg.Endpoint}
+	if oa.Endpoint.AuthStyle == oauth2.AuthStyleAutoDetect {
+		oa.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+		if oa.ClientSecret == "" {
+			oa.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+		}
 	}
-	newToken, err := cfg.TokenSource(ctx, t).Token()
+	client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if client == nil {
+		client = http.DefaultClient
+	}
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, &noRedirect)
+	// Omit the access token to force an exchange even during the grace period.
+	newToken, err := oa.TokenSource(ctx, &oauth2.Token{RefreshToken: t.RefreshToken}).Token()
 	if err != nil {
 		return nil, fmt.Errorf("identity/oidc: refresh failed: %w", err)
 	}

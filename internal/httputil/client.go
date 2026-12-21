@@ -140,7 +140,7 @@ func Do(ctx context.Context, method, endpoint, userAgent string, headers map[str
 			}
 			return errors.New(http.StatusText(http.StatusBadRequest))
 		default:
-			return errors.New(http.StatusText(resp.StatusCode))
+			return statusError(resp.StatusCode)
 		}
 	}
 	if response != nil {
@@ -150,4 +150,13 @@ func Do(ctx context.Context, method, endpoint, userAgent string, headers map[str
 		}
 	}
 	return nil
+}
+
+type statusError int
+
+func (e statusError) Error() string { return http.StatusText(int(e)) }
+
+// Temporary reports whether the same request can succeed later.
+func (e statusError) Temporary() bool {
+	return e == http.StatusRequestTimeout || e == http.StatusTooManyRequests || e >= 500
 }

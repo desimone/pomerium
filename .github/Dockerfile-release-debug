@@ -22,6 +22,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY licenses/POMERIUM-COMMUNITY-LICENSE-1.0.txt /pomerium/LICENSE
 COPY pomerium /bin/
+COPY pomerium-migrate /bin/
 RUN touch /pomerium/config.yaml
 ENTRYPOINT [ "/bin/pomerium" ]
 CMD ["--config","/pomerium/config.yaml"]

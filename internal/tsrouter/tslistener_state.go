@@ -2,6 +2,7 @@ package tsrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"tailscale.com/ipn"
 
+	"github.com/pomerium/pomerium/internal/statecas"
 	databrokerpb "github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/protoutil"
 )
@@ -83,4 +85,70 @@ func (store *tsListenerStateStore) WriteState(id ipn.StateKey, bs []byte) error 
 		return op.Failure(fmt.Errorf("error writing tailscale state to databroker: %w", err))
 	}
 	return nil
+}
+
+type stateCASTSListenerStateStore struct {
+	ctx      context.Context
+	hostname string
+	store    statecas.Store
+}
+
+func newStateCASTSListenerStateStore(ctx context.Context, listener *tsListener, store statecas.Store) ipn.StateStore {
+	return &stateCASTSListenerStateStore{
+		ctx:      ctx,
+		hostname: listener.Settings.Hostname.Value,
+		store:    store,
+	}
+}
+
+func (s *stateCASTSListenerStateStore) key(id ipn.StateKey) string {
+	return fmt.Sprintf("tailscale/%s/%s.enc", s.hostname, string(id))
+}
+
+func (s *stateCASTSListenerStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	obj, err := s.store.Get(s.ctx, s.key(id))
+	if errors.Is(err, statecas.ErrNotFound) {
+		return nil, ipn.ErrStateNotExist
+	}
+	if err != nil {
+		return nil, fmt.Errorf("error reading tailscale state from statecas: %w", err)
+	}
+	return append([]byte(nil), obj.Data...), nil
+}
+
+func (s *stateCASTSListenerStateStore) WriteState(id ipn.StateKey, bs []byte) error {
+	k := s.key(id)
+	for range 6 {
+		obj, err := s.store.Get(s.ctx, k)
+		if len(bs) == 0 {
+			if errors.Is(err, statecas.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if derr := s.store.DeleteIfMatch(s.ctx, k, obj.Version); errors.Is(derr, statecas.ErrConflict) {
+				continue
+			} else if derr != nil && !errors.Is(derr, statecas.ErrNotFound) {
+				return derr
+			}
+			return nil
+		}
+		if errors.Is(err, statecas.ErrNotFound) {
+			if _, perr := s.store.PutIfNoneMatch(s.ctx, k, bs); errors.Is(perr, statecas.ErrConflict) {
+				continue
+			} else {
+				return perr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if _, perr := s.store.PutIfMatch(s.ctx, k, obj.Version, bs); errors.Is(perr, statecas.ErrConflict) {
+			continue
+		} else {
+			return perr
+		}
+	}
+	return fmt.Errorf("error writing tailscale state %s: %w", id, statecas.ErrConflict)
 }

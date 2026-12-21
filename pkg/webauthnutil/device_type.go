@@ -57,6 +57,18 @@ var predefinedDeviceTypes = map[string]*device.Type{
 	},
 }
 
+// PredefinedDeviceType returns the built-in device type for deviceTypeID,
+// falling back to a cloned DefaultDeviceType with its ID set to deviceTypeID.
+func PredefinedDeviceType(deviceTypeID string) *device.Type {
+	deviceType := predefinedDeviceTypes[deviceTypeID]
+	if deviceType != nil {
+		return proto.Clone(deviceType).(*device.Type)
+	}
+	deviceType = proto.Clone(predefinedDeviceTypes[DefaultDeviceType]).(*device.Type)
+	deviceType.Id = deviceTypeID
+	return deviceType
+}
+
 // GetDeviceType gets the device type from the databroker. If the device type does not exist in the databroker
 // a pre-defined device type may be returned.
 func GetDeviceType(
@@ -66,11 +78,10 @@ func GetDeviceType(
 ) *device.Type {
 	deviceType, err := device.GetType(ctx, client, deviceTypeID)
 	if status.Code(err) == codes.NotFound {
-		deviceType = predefinedDeviceTypes[deviceTypeID]
+		return PredefinedDeviceType(deviceTypeID)
 	}
 	if deviceType == nil {
-		deviceType = proto.Clone(predefinedDeviceTypes[DefaultDeviceType]).(*device.Type)
-		deviceType.Id = deviceTypeID
+		return PredefinedDeviceType(deviceTypeID)
 	}
 	return deviceType
 }

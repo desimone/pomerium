@@ -155,14 +155,12 @@ func TestServiceAccountMCPIntegration(t *testing.T) {
 	require.NotEmpty(t, result.Content)
 	session.Close()
 
-	// Step 2: Create a service account for the same user in the databroker.
-	dbClient := env.NewDataBrokerServiceClient()
+	// Step 2: Create a service account for the same user.
 	sa := &user.ServiceAccount{
 		Id:     "test-sa-001",
 		UserId: "user@example.com",
 	}
-	_, err = user.PutServiceAccount(ctx, dbClient, sa)
-	require.NoError(t, err)
+	require.NoError(t, env.PutServiceAccount(ctx, sa))
 
 	// Sign a JWT for the service account.
 	saJWT, err := cryptutil.SignServiceAccount(
@@ -211,8 +209,7 @@ func TestServiceAccountMCPIntegration(t *testing.T) {
 			UserId:    "user@example.com",
 			ExpiresAt: timestamppb.New(time.Now().Add(-1 * time.Hour)),
 		}
-		_, err := user.PutServiceAccount(ctx, dbClient, expiredSA)
-		require.NoError(t, err)
+		require.NoError(t, env.PutServiceAccount(ctx, expiredSA))
 
 		expiredJWT, err := cryptutil.SignServiceAccount(
 			env.SharedSecret(),
@@ -279,8 +276,7 @@ func TestServiceAccountMCPIntegration(t *testing.T) {
 			Id:     "test-sa-nosession",
 			UserId: "nonexistent@example.com",
 		}
-		_, err := user.PutServiceAccount(ctx, dbClient, noSessionSA)
-		require.NoError(t, err)
+		require.NoError(t, env.PutServiceAccount(ctx, noSessionSA))
 
 		noSessionJWT, err := cryptutil.SignServiceAccount(
 			env.SharedSecret(),
@@ -412,13 +408,11 @@ func TestServiceAccountExtProcHandlerIntegration(t *testing.T) {
 
 	// Create a service account and sign a JWT.
 	ctx := t.Context()
-	dbClient := env.NewDataBrokerServiceClient()
 	sa := &user.ServiceAccount{
 		Id:     "extproc-sa-001",
 		UserId: "user@example.com",
 	}
-	_, err := user.PutServiceAccount(ctx, dbClient, sa)
-	require.NoError(t, err)
+	require.NoError(t, env.PutServiceAccount(ctx, sa))
 
 	saJWT, err := cryptutil.SignServiceAccount(
 		env.SharedSecret(),

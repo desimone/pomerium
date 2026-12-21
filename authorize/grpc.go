@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	envoy_service_auth_v3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"github.com/rs/zerolog"
@@ -18,16 +19,19 @@ import (
 
 	"github.com/pomerium/pomerium/authorize/checkrequest"
 	"github.com/pomerium/pomerium/authorize/evaluator"
+	authzstore "github.com/pomerium/pomerium/authorize/internal/store"
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/config/envoyconfig"
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/mcp"
 	"github.com/pomerium/pomerium/internal/sessions"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/contextutil"
 	"github.com/pomerium/pomerium/pkg/endpoints"
 	configpb "github.com/pomerium/pomerium/pkg/grpc/config"
 	"github.com/pomerium/pomerium/pkg/grpc/session"
+	"github.com/pomerium/pomerium/pkg/grpc/user"
 	"github.com/pomerium/pomerium/pkg/grpcutil"
 	"github.com/pomerium/pomerium/pkg/storage"
 	"github.com/pomerium/pomerium/pkg/telemetry/requestid"
@@ -38,10 +42,21 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 	ctx, span := a.tracer.Start(ctx, "authorize.grpc.Check")
 	defer span.End()
 
-	ctx = a.withQuerierForCheckRequest(ctx)
+	for range 2 {
+		state := a.state.Load()
+		resp, err := a.checkOnce(context.WithValue(ctx, checkViewKey{}, state), state, in)
+		if !errors.Is(err, errViewChanged) {
+			return resp, err
+		}
+	}
+	return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "authorization view changed"), nil
+}
 
-	state := a.state.Load()
-	mcpEnabled := a.currentConfig.Load().Options.IsRuntimeFlagSet(config.RuntimeFlagMCP)
+var errViewChanged = errors.New("authorization view changed")
+
+func (a *Authorize) checkOnce(ctx context.Context, state *authorizeState, in *envoy_service_auth_v3.CheckRequest) (*envoy_service_auth_v3.CheckResponse, error) {
+	ctx = a.withQuerierForCheckRequest(ctx)
+	mcpEnabled := a.requestState(ctx).cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagMCP)
 
 	// convert the incoming envoy-style http request into a go-style http request
 	hreq := getHTTPRequestFromCheckRequest(in)
@@ -56,8 +71,15 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 		return nil, err
 	}
 
+	a.recordObservedRouteGen(req.EnvoyRouteID, req.EnvoyRouteChecksum)
+
+	// Protected routes require a route ID and nonzero matching generation from Envoy.
+	if !req.IsInternal && (req.EnvoyRouteID == "" || req.Policy == nil || req.EnvoyRouteChecksum == 0 || req.Policy.Checksum() != req.EnvoyRouteChecksum) {
+		return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "route generation unavailable"), nil
+	}
+
 	// Add MCP information to trace if available
-	updateSpanWithMCPInfo(span, req.MCP)
+	updateSpanWithMCPInfo(oteltrace.SpanFromContext(ctx), req.MCP)
 
 	// Handle CORS preflight for MCP server routes.
 	// OPTIONS requests must be answered with CORS headers before any auth
@@ -69,16 +91,7 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 		return mkDeniedCheckResponse(http.StatusNoContent, headers, ""), nil
 	}
 
-	// Cookie + Authorization: Bearer are mutually exclusive trust contexts,
-	// but only on bearer_token_format: jwt routes: cookies come from a
-	// browser, an external JWT comes from an M2M client, so a request
-	// carrying both is a misconfigured client or a confusion attempt —
-	// reject with 400. The IdP access/identity token formats predate this
-	// check and allow both credentials together (a logged-in browser may
-	// send its IdP token via Authorization; see TestBearerTokenFormat), and
-	// on pass-through routes the Authorization header belongs to the
-	// upstream, so neither may be rejected here.
-	cfg := a.currentConfig.Load()
+	cfg := a.requestState(ctx).cfg
 	req.BearerTokenFormat = cfg.GetBearerTokenFormatForPolicy(req.Policy)
 	if req.BearerTokenFormat == configpb.BearerTokenFormat_BEARER_TOKEN_FORMAT_JWT &&
 		hasCookieAndBearer(hreq, cfg.Options.CookieName) {
@@ -89,12 +102,178 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 	}
 
 	// load the session
-	s, err := a.loadSession(ctx, hreq, req)
-	if errors.Is(err, sessions.ErrInvalidSession) {
-		// ENG-2172: if this is an invalid session, don't evaluate policy, return forbidden
-		return a.deniedResponse(ctx, in, int32(http.StatusForbidden), http.StatusText(http.StatusForbidden), nil)
-	} else if err != nil {
-		return nil, fmt.Errorf("error loading session: %w", err)
+	var s sessionOrServiceAccount
+	arrival := time.Now()
+	var view *statecas.SessionView
+	var serviceAccount *user.ServiceAccount
+	var userInfoDeadline time.Time
+	skipUnauthInternal := req.IsInternal && !evaluator.InternalPathNeedsLogin(req.HTTP.Path)
+	if a.sessions != nil && !skipUnauthInternal {
+		var browserHandle bool
+		var saHandle *session.Handle
+		if access, ok := httputil.BearerToken(hreq.Header.Get(httputil.HeaderAuthorization)); ok && mcpEnabled && (req.Policy.IsMCPServer() || strings.HasPrefix(hreq.URL.Path, mcp.DefaultPrefix)) {
+			id, rev, e := state.mcp.GetSessionAndVersionFromAccessToken(access)
+			if e != nil {
+				// Allow Pomerium service account tokens presented as
+				// "Authorization: Bearer Pomerium-<JWT>" on MCP server routes
+				// without falling through to browser cookies on invalid MCP tokens.
+				if h, herr := state.sessionStore.ReadSessionHandleAndCheckIDP(hreq); herr == nil && h != nil && h.DatabrokerServerVersion == nil {
+					saHandle = h
+				} else {
+					err = statecas.ErrNotFound
+				}
+			} else {
+				view, err = a.sessions.ByID(ctx, id, rev)
+			}
+		} else {
+			if !(req.IsInternal && slices.Contains(oidcBridgeEndpoints, hreq.URL.Path)) {
+				idpSess, idpErr := state.idpTokenSessionCreator.CreateSession(ctx, cfg, req.Policy, hreq)
+				switch {
+				case idpErr == nil && idpSess != nil:
+					view, err = a.sessions.ByID(ctx, idpSess.GetId(), 0)
+				case errors.Is(idpErr, sessions.ErrInvalidSession):
+					// ENG-2172: if this is an invalid session, don't evaluate policy, return forbidden
+					return a.deniedResponse(ctx, in, int32(http.StatusForbidden), http.StatusText(http.StatusForbidden), nil)
+				case !errors.Is(idpErr, sessions.ErrNoSessionFound):
+					return nil, fmt.Errorf("error creating session from incoming request: %w", idpErr)
+				}
+			}
+			if view == nil && err == nil {
+				if handle, _ := state.sessionStore.ReadSessionHandleAndCheckIDP(hreq); handle != nil {
+					if handle.DatabrokerServerVersion != nil {
+						browserHandle = true
+						view, err = a.sessions.Get(ctx, handle)
+					} else if cfg.Options.LegacyDataBrokerDisabled() || a.stateStore != nil {
+						saHandle = handle
+					}
+				}
+			}
+		}
+		if saHandle != nil && err == nil {
+			serviceAccount, err = a.loadStateCASServiceAccount(ctx, saHandle)
+		}
+		idleTimeout := cfg.Options.StateStrictIdleTimeout
+		if err == nil && view != nil && idleTimeout > 0 {
+			last := view.LastAccessedAt
+			if last.IsZero() && view.Session.GetAccessedAt() != nil {
+				last = view.Session.GetAccessedAt().AsTime().UTC()
+			}
+			if !last.IsZero() && arrival.UTC().Sub(last) >= idleTimeout {
+				// Already past idle timeout locally: check authoritative idle
+				// before triggering any remote IdP or UserInfo call.
+				view, err = a.sessions.EnforceStrictIdle(ctx, view, idleTimeout, arrival)
+			}
+		}
+		// Refresh due OAuth grants on every authenticated route by default so a
+		// user refused by the IdP loses access everywhere within the access
+		// token lifetime, matching upstream background refresh.
+		needOAuthToken := true
+		if err == nil && view != nil && state.sessionRefresher != nil {
+			view, err = state.sessionRefresher.RefreshCached(
+				ctx,
+				a.sessions,
+				view,
+				needOAuthToken,
+				false,
+				0,
+			)
+		}
+		if err == nil && view != nil && state.userInfo != nil {
+			uiErr := state.userInfo.ensureFresh(ctx, view.Session, req.Policy)
+			switch {
+			case errors.Is(uiErr, errSessionEnded):
+				err = statecas.ErrSessionRevoked
+			case uiErr != nil:
+				err = uiErr
+			default:
+				latest, lerr := a.sessions.ByID(ctx, view.Session.GetId(), view.Revision)
+				if lerr == nil {
+					view = latest
+				} else if errors.Is(lerr, statecas.ErrSessionRevoked) ||
+					errors.Is(lerr, statecas.ErrSessionExpired) ||
+					errors.Is(lerr, statecas.ErrNotFound) {
+					err = lerr
+				}
+			}
+		}
+		if err == nil && view != nil && idleTimeout > 0 {
+			view, err = a.sessions.EnforceStrictIdle(ctx, view, idleTimeout, arrival)
+		}
+		switch {
+		case errors.Is(err, statecas.ErrSessionExpired),
+			errors.Is(err, statecas.ErrNotFound),
+			errors.Is(err, statecas.ErrSessionRevoked),
+			errors.Is(err, statecas.ErrReauthRequired):
+			resp, rerr := a.requireLoginResponse(ctx, in, req)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if browserHandle {
+				if dr := resp.GetDeniedResponse(); dr != nil {
+					dr.Headers = append(dr.Headers, toEnvoyHeaders(clearHandleHeaders(state.sessionStore))...)
+				}
+			}
+			return resp, nil
+		case err != nil:
+			// Preserve cookie on temporary outage or containment.
+			return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "session state unavailable"), nil
+		}
+		if view != nil {
+			s = view.Session
+			sessionDeadline := view.Deadline
+			if state.userInfo != nil && state.userInfo.options.SupportsUserRefresh() && state.userInfo.usesUserInfo(req.Policy) && view.Session.GetOauthToken() != nil {
+				if checked := view.Session.GetUserInfoCheckedAt(); checked != nil {
+					userInfoDeadline = checked.AsTime().UTC().Add(userInfoMaxAge)
+					if sessionDeadline.IsZero() || userInfoDeadline.Before(sessionDeadline) {
+						sessionDeadline = userInfoDeadline
+					}
+				}
+			}
+			ctx = storage.WithQuerier(ctx, &evaluator.SnapshotQuerier{
+				Session:         view.Session,
+				User:            view.User,
+				SessionDeadline: sessionDeadline,
+				Devices:         a.devices,
+				Records:         a.records,
+			})
+		} else if serviceAccount != nil {
+			s = serviceAccount
+			var saDeadline time.Time
+			if serviceAccount.GetExpiresAt() != nil {
+				saDeadline = serviceAccount.GetExpiresAt().AsTime().UTC()
+			}
+			ctx = storage.WithQuerier(ctx, &evaluator.SnapshotQuerier{
+				ServiceAccount:  serviceAccount,
+				SessionDeadline: saDeadline,
+				Devices:         a.devices,
+				Records:         a.records,
+			})
+		}
+	}
+	if !cfg.Options.LegacyDataBrokerDisabled() && s == nil {
+		s, err = a.loadSession(ctx, hreq, req)
+		if errors.Is(err, sessions.ErrInvalidSession) {
+			// ENG-2172: if this is an invalid session, don't evaluate policy, return forbidden
+			return a.deniedResponse(ctx, in, int32(http.StatusForbidden), http.StatusText(http.StatusForbidden), nil)
+		} else if err != nil {
+			return nil, fmt.Errorf("error loading session: %w", err)
+		}
+		if sess, ok := s.(*session.Session); ok {
+			err := state.userInfo.ensureFresh(ctx, sess, req.Policy)
+			if errors.Is(err, errSessionEnded) {
+				s = nil
+			} else if err != nil {
+				return nil, fmt.Errorf("error confirming user info: %w", err)
+			}
+		}
+		if sess, ok := s.(*session.Session); ok && sess != nil && a.revocations != nil {
+			if rerr := a.revocations.Check(sess.GetId(), sess.GetUserId(), sess.GetIdToken().GetIssuer(), sess.GetIDPSessionID(), sess.GetIssuedAt().AsTime()); rerr != nil {
+				if errors.Is(rerr, statecas.ErrSessionRevoked) {
+					return a.deniedResponse(ctx, in, http.StatusForbidden, http.StatusText(http.StatusForbidden), clearHandleHeaders(state.sessionStore))
+				}
+				return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "revocation status unavailable"), nil
+			}
+		}
 	}
 
 	if s != nil {
@@ -105,6 +284,9 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 	res, err := state.evaluator.Evaluate(ctx, req)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Str("request-id", requestID).Msg("error during OPA evaluation")
+		if errors.Is(err, authzstore.ErrFailClosedLookup) {
+			return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "required policy data unavailable"), nil
+		}
 		return nil, err
 	}
 
@@ -117,8 +299,45 @@ func (a *Authorize) Check(ctx context.Context, in *envoy_service_auth_v3.CheckRe
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Str("request-id", requestID).Msg("grpc check ext_authz_error")
 	}
+	if err == nil && resp.GetOkResponse() != nil {
+		cur := a.state.Load()
+		if (cur != state && (cur == nil || cur.cfgChecksum != state.cfgChecksum)) ||
+			(view != nil && !a.sessions.Current(ctx, view)) ||
+			(!userInfoDeadline.IsZero() && !time.Now().Before(userInfoDeadline)) {
+			return nil, errViewChanged
+		}
+		if sess, ok := s.(*session.Session); ok && sess != nil && a.revocations != nil {
+			if rerr := a.revocations.Check(sess.Id, sess.UserId, sess.GetIdToken().GetIssuer(), sess.GetIDPSessionID(), sess.GetIssuedAt().AsTime()); rerr != nil {
+				if errors.Is(rerr, statecas.ErrSessionRevoked) {
+					return mkDeniedCheckResponse(http.StatusForbidden, clearHandleHeaders(state.sessionStore), "session revoked"), nil
+				}
+				return mkDeniedCheckResponse(http.StatusServiceUnavailable, nil, "revocation status unavailable"), nil
+			}
+		}
+	}
 	a.logAuthorizeCheck(ctx, zerolog.InfoLevel, req, res, s)
 	return resp, err
+}
+
+func (a *Authorize) loadStateCASServiceAccount(ctx context.Context, handle *session.Handle) (*user.ServiceAccount, error) {
+	if a.stateStore == nil {
+		return nil, statecas.ErrNotFound
+	}
+	saCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	sa, _, err := (&statecas.ServiceAccountStore{Store: a.stateStore}).Get(saCtx, handle.Id)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if (handle.UserId != "" && sa.GetUserId() != handle.UserId) || sa.Validate() != nil {
+		return nil, statecas.ErrSessionRevoked
+	}
+	if a.revocations != nil {
+		if rerr := a.revocations.CheckServiceAccount(sa.GetId(), sa.GetUserId(), sa.GetIssuedAt().AsTime()); rerr != nil {
+			return nil, rerr
+		}
+	}
+	return sa, nil
 }
 
 func (a *Authorize) loadSession(
@@ -139,7 +358,7 @@ func (a *Authorize) loadSession(
 		return nil, err
 	}
 
-	h, hErr := a.state.Load().sessionStore.ReadSessionHandleAndCheckIDP(hreq)
+	h, hErr := a.requestState(ctx).sessionStore.ReadSessionHandleAndCheckIDP(hreq)
 	if h == nil {
 		log.Ctx(ctx).Debug().
 			Str("request-id", requestID).
@@ -180,7 +399,7 @@ func (a *Authorize) maybeGetSessionFromRequest(
 	req *evaluator.Request,
 ) (*session.Session, error) {
 	policy := req.Policy
-	if a.currentConfig.Load().Options.IsRuntimeFlagSet(config.RuntimeFlagMCP) {
+	if a.requestState(ctx).cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagMCP) {
 		if policy.IsMCPServer() || strings.HasPrefix(hreq.URL.Path, mcp.DefaultPrefix) {
 			s, err := a.getMCPSession(ctx, hreq)
 			if err != nil {
@@ -193,20 +412,12 @@ func (a *Authorize) maybeGetSessionFromRequest(
 
 	// this is a request sent to Pomerium's OIDC bridge endpoints
 	if req.IsInternal && slices.Contains(oidcBridgeEndpoints, hreq.URL.Path) {
-		// this sentinel allows Pomerium to continue through to its regular authorization flow
-		// when Pomerium is configured with `bearer_token_format``: "idp_access_token", "idp_identity_token" or "jwt".
-		//
-		// Otherwise, bearer token formats conflict with OIDC bridge's functionality:
-		//  1. OIDC Bridge mints tokens that are not associated with the idP, for use with its own
-		//     OIDC provider endpoints
-		//  2. bearer token handling below assumes that Authorization: Bearer <Token> is an idP
-		//     token that must be verified upstream, which will result in a 403, instead of succeeding.
 		return nil, sessions.ErrNoSessionFound
 	}
 
 	// attempt to create a session from an incoming idP token
-	return a.state.Load().idpTokenSessionCreator.
-		CreateSession(ctx, a.currentConfig.Load(), policy, hreq)
+	return a.requestState(ctx).idpTokenSessionCreator.
+		CreateSession(ctx, a.requestState(ctx).cfg, policy, hreq)
 }
 
 func (a *Authorize) getMCPSession(
@@ -222,7 +433,7 @@ func (a *Authorize) getMCPSession(
 	if !ok {
 		return nil, fmt.Errorf("authorization header does not use the Bearer scheme: %w", sessions.ErrNoSessionFound)
 	}
-	sessionID, sessionRecordVersion, err := a.state.Load().mcp.GetSessionAndVersionFromAccessToken(accessToken)
+	sessionID, sessionRecordVersion, err := a.requestState(ctx).mcp.GetSessionAndVersionFromAccessToken(accessToken)
 	if err != nil {
 		return nil, fmt.Errorf("no session found for access token: %w: %w", err, sessions.ErrNoSessionFound)
 	}
@@ -314,7 +525,7 @@ func (a *Authorize) getEvaluatorRequestFromCheckRequest(
 		EnvoyRouteChecksum: envoyconfig.ExtAuthzContextExtensionsRouteChecksum(attrs.GetContextExtensions()),
 		EnvoyRouteID:       envoyconfig.ExtAuthzContextExtensionsRouteID(attrs.GetContextExtensions()),
 	}
-	req.Policy = a.getMatchingPolicy(req.EnvoyRouteID)
+	req.Policy = a.getMatchingPolicy(ctx, req.EnvoyRouteID)
 
 	if req.Policy.IsMCPServer() {
 		// Envoy buffers one byte past max_request_bytes, so a longer body is
@@ -334,8 +545,8 @@ func (a *Authorize) getEvaluatorRequestFromCheckRequest(
 	return req, nil
 }
 
-func (a *Authorize) getMatchingPolicy(routeID string) *config.Policy {
-	options := a.currentConfig.Load().Options
+func (a *Authorize) getMatchingPolicy(ctx context.Context, routeID string) *config.Policy {
+	options := a.requestState(ctx).cfg.Options
 
 	for p := range options.GetAllPolicies() {
 		id, _ := p.RouteID()
@@ -348,7 +559,13 @@ func (a *Authorize) getMatchingPolicy(routeID string) *config.Policy {
 }
 
 func (a *Authorize) withQuerierForCheckRequest(ctx context.Context) context.Context {
-	state := a.state.Load()
+	state := a.requestState(ctx)
+	if state.cfg != nil && state.cfg.Options.LegacyDataBrokerDisabled() {
+		return storage.WithQuerier(ctx, &evaluator.SnapshotQuerier{
+			Devices: a.devices,
+			Records: a.records,
+		})
+	}
 	q := storage.NewQuerier(state.dataBrokerClient)
 	q = storage.NewCachingQuerier(q, storage.GlobalCache)
 	// if sync queriers are enabled, use those

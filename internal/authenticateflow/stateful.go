@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/sessions"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
 	"github.com/pomerium/pomerium/pkg/endpoints"
@@ -57,6 +59,8 @@ type Stateful struct {
 	sharedCipher cipher.AEAD
 	// sessionDuration is the maximum Pomerium session duration
 	sessionDuration time.Duration
+	// strictIdleTimeout optionally enforces a shared session idle timeout
+	strictIdleTimeout time.Duration
 	// sessionStore is the session store used to persist a user's session
 	sessionStore sessions.HandleWriter
 
@@ -69,10 +73,14 @@ type Stateful struct {
 	codeReader  code.Reader
 	codeRevoker code.Revoker
 
+	sessions      *statecas.SessionCache
+	stateStore    statecas.Store
 	signInHandler SSHSignInHandler
 }
 
 type StatefulFlowOptions struct {
+	sessions      *statecas.SessionCache
+	stateStore    statecas.Store
 	signInHandler SSHSignInHandler
 }
 
@@ -83,6 +91,14 @@ func (s *StatefulFlowOptions) Apply(opts ...StatefulFlowOption) {
 }
 
 type StatefulFlowOption func(*StatefulFlowOptions)
+
+func WithSessionCache(c *statecas.SessionCache) StatefulFlowOption {
+	return func(o *StatefulFlowOptions) { o.sessions = c }
+}
+
+func WithStateStore(store statecas.Store) StatefulFlowOption {
+	return func(o *StatefulFlowOptions) { o.stateStore = store }
+}
 
 func WithSSHSignInHandler(handler SSHSignInHandler) StatefulFlowOption {
 	return func(sfo *StatefulFlowOptions) {
@@ -107,9 +123,12 @@ func NewStateful(
 	options.Apply(opts...)
 
 	s := &Stateful{
-		sessionDuration: cfg.Options.CookieExpire,
-		sessionStore:    sessionStore,
-		signInHandler:   options.signInHandler,
+		sessionDuration:   cfg.Options.CookieExpire,
+		strictIdleTimeout: cfg.Options.StateStrictIdleTimeout,
+		sessionStore:      sessionStore,
+		sessions:          options.sessions,
+		stateStore:        options.stateStore,
+		signInHandler:     options.signInHandler,
 	}
 
 	var err error
@@ -138,21 +157,27 @@ func NewStateful(
 		s.defaultIdentityProviderID = idp.GetId()
 	}
 
-	dataBrokerConn, err := outboundGrpcConn.Get(ctx,
-		&grpc.OutboundOptions{
-			OutboundPort: cfg.OutboundPort,
-			SignedJWTKey: s.sharedKey,
-		}, googlegrpc.WithStatsHandler(trace.NewClientStatsHandler(
-			otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider)),
-			outboundDatabrokerTraceClientOpts...,
-		)))
-	if err != nil {
-		return nil, err
-	}
+	if !cfg.Options.LegacyDataBrokerDisabled() {
+		dataBrokerConn, err := outboundGrpcConn.Get(ctx,
+			&grpc.OutboundOptions{
+				OutboundPort: cfg.OutboundPort,
+				SignedJWTKey: s.sharedKey,
+			}, googlegrpc.WithStatsHandler(trace.NewClientStatsHandler(
+				otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider)),
+				outboundDatabrokerTraceClientOpts...,
+			)))
+		if err != nil {
+			return nil, err
+		}
 
-	s.dataBrokerClient = databroker.NewDataBrokerServiceClient(dataBrokerConn)
-	s.codeReader = code.NewReader(databroker.NewStaticClientGetter(s.dataBrokerClient))
-	s.codeRevoker = code.NewRevoker(databroker.NewStaticClientGetter(s.dataBrokerClient))
+		s.dataBrokerClient = databroker.NewDataBrokerServiceClient(dataBrokerConn)
+		s.codeReader = code.NewReader(databroker.NewStaticClientGetter(s.dataBrokerClient))
+		s.codeRevoker = code.NewRevoker(databroker.NewStaticClientGetter(s.dataBrokerClient))
+	} else if s.stateStore != nil && s.sessions != nil {
+		issuer := code.NewStateCASIssuer(ctx, s.stateStore)
+		s.codeReader = issuer
+		s.codeRevoker = issuer
+	}
 	return s, nil
 }
 
@@ -276,41 +301,97 @@ func (s *Stateful) AuthenticatePendingSession(
 		return httputil.NewError(http.StatusMethodNotAllowed, fmt.Errorf("method not allowed"))
 	}
 
-	recordsToProcess := []*databroker.Record{}
-	if createIdentityBinding {
-		recordsToProcess = append(recordsToProcess, s.associateIdentity(sbr.Key, h))
-	}
 	// code confirmed or identity was already persisted.
 	authenticated := confirmed || identityBinding != nil
 	var expiresAt *time.Time
-	if authenticated {
-		sbr.State = session.SessionBindingRequestState_Accepted
-		sessionBinding, expiryTime, err := s.associateSessionBinding(r.Context(), h, sbr)
-		if err != nil {
-			return httputil.NewError(http.StatusBadRequest, err)
+
+	if s.stateStore != nil && s.sessions != nil {
+		var sessionExpiry *time.Time
+		if authenticated {
+			sbr.State = session.SessionBindingRequestState_Accepted
+			expiry, err := s.sessionExpiresAt(r.Context(), h)
+			if err != nil {
+				return httputil.NewError(http.StatusBadRequest, err)
+			}
+			if expiry == nil {
+				defaultT := time.Now().Add(time.Hour * 48)
+				expiry = &defaultT
+			}
+			sessionExpiry = expiry
+			expiresAt = expiry
+		} else {
+			sbr.State = session.SessionBindingRequestState_Revoked
 		}
-		expiresAt = &expiryTime
-		recordsToProcess = append(recordsToProcess, sessionBinding)
+		if identityBinding != nil || createIdentityBinding {
+			expiresAt = nil
+		}
+		// Decide the SSH binding request code FIRST so a session or identity
+		// binding can never exist without a matching committed decision.
+		if err := code.DecideStateCASCode(r.Context(), s.stateStore, code.CodeID(sbrID), sbr.State); err != nil {
+			if errors.Is(err, statecas.ErrConflict) {
+				return httputil.NewError(http.StatusConflict, fmt.Errorf("code already processed"))
+			}
+			if errors.Is(err, statecas.ErrNotFound) {
+				return httputil.NewError(http.StatusBadRequest, fmt.Errorf("code invalid or expired"))
+			}
+			return httputil.NewError(http.StatusInternalServerError, err)
+		}
+		bindings := &statecas.SSHBindingStore{Store: s.stateStore}
+		if createIdentityBinding {
+			if err := bindings.PutIdentityBinding(r.Context(), sbr.Key, &session.IdentityBinding{
+				Protocol: session.ProtocolSSH,
+				UserId:   h.UserId,
+				IdpId:    h.IdentityProviderId,
+			}); err != nil {
+				return httputil.NewError(http.StatusInternalServerError, err)
+			}
+		}
+		if authenticated {
+			if err := bindings.PutSessionBinding(r.Context(), sbr.Key, &session.SessionBinding{
+				Protocol:  session.ProtocolSSH,
+				SessionId: h.Id,
+				IssuedAt:  timestamppb.New(h.Iat.AsTime()),
+				ExpiresAt: timestamppb.New(*sessionExpiry),
+				UserId:    h.UserId,
+				Details:   sbr.GetDetails(),
+			}); err != nil {
+				return httputil.NewError(http.StatusInternalServerError, err)
+			}
+		}
 	} else {
-		sbr.State = session.SessionBindingRequestState_Revoked
-	}
+		recordsToProcess := []*databroker.Record{}
+		if createIdentityBinding {
+			recordsToProcess = append(recordsToProcess, s.associateIdentity(sbr.Key, h))
+		}
+		if authenticated {
+			sbr.State = session.SessionBindingRequestState_Accepted
+			sessionBinding, expiryTime, err := s.associateSessionBinding(r.Context(), h, sbr)
+			if err != nil {
+				return httputil.NewError(http.StatusBadRequest, err)
+			}
+			expiresAt = &expiryTime
+			recordsToProcess = append(recordsToProcess, sessionBinding)
+		} else {
+			sbr.State = session.SessionBindingRequestState_Revoked
+		}
 
-	// never expires when user sets "remember me"
-	if identityBinding != nil || createIdentityBinding {
-		expiresAt = nil
-	}
+		// never expires when user sets "remember me"
+		if identityBinding != nil || createIdentityBinding {
+			expiresAt = nil
+		}
 
-	// sbr / code is always processed
-	recordsToProcess = append(recordsToProcess, &databroker.Record{
-		Id:   sbrID,
-		Type: grpcutil.GetTypeURL(sbr),
-		Data: protoutil.NewAny(sbr),
-	})
+		// sbr / code is always processed
+		recordsToProcess = append(recordsToProcess, &databroker.Record{
+			Id:   sbrID,
+			Type: grpcutil.GetTypeURL(sbr),
+			Data: protoutil.NewAny(sbr),
+		})
 
-	if _, err := s.dataBrokerClient.Put(r.Context(), &databroker.PutRequest{
-		Records: recordsToProcess,
-	}); err != nil {
-		return httputil.NewError(http.StatusInternalServerError, err)
+		if _, err := s.dataBrokerClient.Put(r.Context(), &databroker.PutRequest{
+			Records: recordsToProcess,
+		}); err != nil {
+			return httputil.NewError(http.StatusInternalServerError, err)
+		}
 	}
 
 	session, user, _ := s.GetSessionAndUser(r, h)
@@ -343,6 +424,16 @@ func (s *Stateful) hasIdentityBinding(
 	ctx context.Context,
 	sbr *session.SessionBindingRequest,
 ) (*session.IdentityBinding, bool, error) {
+	if s.stateStore != nil && s.sessions != nil {
+		ib, err := (&statecas.SSHBindingStore{Store: s.stateStore}).GetIdentityBinding(ctx, sbr.Key)
+		if errors.Is(err, statecas.ErrNotFound) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, httputil.NewError(http.StatusInternalServerError, err)
+		}
+		return ib, true, nil
+	}
 	var identityBinding session.IdentityBinding
 	resp, err := s.dataBrokerClient.Get(ctx, &databroker.GetRequest{
 		Type: "type.googleapis.com/session.IdentityBinding",
@@ -525,6 +616,14 @@ func (s *Stateful) PersistSession(
 	sess.Audience = h.Aud
 	sess.SetRawIDToken(claims.RawIDToken)
 	sess.AddClaims(claims.Flatten())
+	sess.UserInfoClaimKeys = claims.UserInfoClaimKeys
+	sess.UserInfoCheckedAt = timestamppb.New(now)
+
+	if s.sessions != nil {
+		profile := &user.User{Id: sess.UserId}
+		profile.PopulateFromClaims(claims.Claims)
+		return s.sessions.Save(ctx, h, &statecas.SessionView{Session: sess, User: profile})
+	}
 
 	u, _ := user.Get(ctx, s.dataBrokerClient, sess.GetUserId())
 	if u == nil {
@@ -554,23 +653,7 @@ func (s *Stateful) PersistSession(
 func (s *Stateful) GetUserInfoData(
 	r *http.Request, h *session.Handle,
 ) handlers.UserInfoData {
-	var isImpersonated bool
-	pbSession, err := session.Get(r.Context(), s.dataBrokerClient, h.Id)
-	if sid := pbSession.GetImpersonateSessionId(); sid != "" {
-		pbSession, err = session.Get(r.Context(), s.dataBrokerClient, sid)
-		isImpersonated = true
-	}
-	if err != nil {
-		pbSession = session.New(h.IdentityProviderId, h.Id)
-	}
-
-	pbUser, err := user.Get(r.Context(), s.dataBrokerClient, pbSession.GetUserId())
-	if err != nil {
-		pbUser = &user.User{
-			Id: pbSession.GetUserId(),
-		}
-	}
-	return SessionUserAsInfoData(pbSession, pbUser, isImpersonated)
+	return SessionUserAsInfoData(s.GetSessionAndUser(r, h))
 }
 
 func SessionUserAsInfoData(pbSession *session.Session, pbUser *user.User, isImpersonated bool) handlers.UserInfoData {
@@ -584,6 +667,17 @@ func SessionUserAsInfoData(pbSession *session.Session, pbUser *user.User, isImpe
 func (s *Stateful) GetSessionAndUser(
 	r *http.Request, h *session.Handle,
 ) (*session.Session, *user.User, bool) {
+	if s.sessions != nil {
+		if v, err := s.sessions.Get(r.Context(), h); err == nil {
+			if sid := v.Session.GetImpersonateSessionId(); sid != "" {
+				if imp, ierr := s.sessions.ByID(r.Context(), sid, 1); ierr == nil {
+					return imp.Session, imp.User, true
+				}
+			}
+			return v.Session, v.User, false
+		}
+		return &session.Session{}, &user.User{}, false
+	}
 	var isImpersonated bool
 	pbSession, err := session.Get(r.Context(), s.dataBrokerClient, h.Id)
 	if sid := pbSession.GetImpersonateSessionId(); sid != "" {
@@ -652,6 +746,18 @@ func (s *Stateful) RevokeSession(
 func (s *Stateful) VerifySession(
 	ctx context.Context, _ *http.Request, h *session.Handle,
 ) error {
+	if s.sessions != nil {
+		v, err := s.sessions.Get(ctx, h)
+		if err != nil {
+			return err
+		}
+		if s.strictIdleTimeout > 0 {
+			if _, err = s.sessions.EnforceStrictIdle(ctx, v, s.strictIdleTimeout, time.Now()); err != nil {
+				return err
+			}
+		}
+		return v.Session.Validate()
+	}
 	sess, err := session.Get(ctx, s.dataBrokerClient, h.Id)
 	if err != nil {
 		return fmt.Errorf("session not found in databroker: %w", err)
@@ -660,6 +766,13 @@ func (s *Stateful) VerifySession(
 }
 
 func (s *Stateful) sessionExpiresAt(ctx context.Context, h *session.Handle) (*time.Time, error) {
+	if s.sessions != nil {
+		v, err := s.sessions.Get(ctx, h)
+		if err != nil {
+			return nil, err
+		}
+		return new(v.Session.ExpiresAt.AsTime()), nil
+	}
 	sess, err := session.Get(ctx, s.dataBrokerClient, h.Id)
 	if err != nil {
 		return nil, fmt.Errorf("session not found in databroker: %w", err)

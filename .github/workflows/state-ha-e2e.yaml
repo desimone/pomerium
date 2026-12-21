@@ -1,0 +1,87 @@
+name: Browser HA State Release Gate
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - "internal/statecas/**"
+      - "config/**"
+      - "authenticate/**"
+      - "authorize/**"
+      - "internal/authenticateflow/**"
+      - "internal/controlplane/**"
+      - "internal/mcp/**"
+      - "internal/oauth21/**"
+      - "proxy/**"
+      - "pkg/identity/manager/**"
+      - "pkg/cmd/pomerium/**"
+      - "cmd/pomerium/**"
+      - "cmd/pomerium-migrate/**"
+      - "scripts/browser_spa_gate.py"
+      - "scripts/browser_ha_e2e.py"
+      - "scripts/state_ha_harness.py"
+      - ".github/workflows/state-ha-e2e.yaml"
+  workflow_dispatch:
+
+jobs:
+  browser-spa-release-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .tool-versions
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+      - name: Install Playwright CLI and Chrome
+        run: |
+          npm install -g @playwright/cli@0.1.27
+          npx --yes playwright install chrome --with-deps
+      - name: Fetch embedded Envoy
+        run: make get-envoy
+      - name: Run real-Chrome Browser SPA Release Gate (Standalone file:// WAL + HA Bucket, DataBroker OFF)
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_spa_gate.py "$PWD" --topology=standalone
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_spa_gate.py "$PWD" --topology=ha
+
+  browser-ha-diagnostics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .tool-versions
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+      - name: Install Playwright CLI and Chrome
+        run: |
+          npm install -g @playwright/cli@0.1.27
+          npx --yes playwright install chrome --with-deps
+      - name: Fetch embedded Envoy
+        run: make get-envoy
+      - name: Build UI for rendered MCP consent page
+        run: make build-ui
+      - name: Run Keycloak + SQLite + GCS Testbench browser & MCP HA diagnostic suites
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_ha_e2e.py --topology=standalone "$PWD" browser-mcp delegated-upstreams mcp-lifetime userinfo-policy
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_ha_e2e.py --topology=standalone "$PWD" 503 drop timeout crash bad-id
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_ha_e2e.py --topology=ha "$PWD" ha large-claims identity-only userinfo-policy browser-mcp delegated-upstreams mcp-lifetime partition backchannel postcommit success expired
+          PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/browser_ha_e2e.py --topology=ha "$PWD" postcommit 503 drop timeout crash bad-id
+
+  state-ha-race-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .tool-versions
+      - name: Fetch embedded Envoy
+        run: make get-envoy
+      - name: Run unfiltered Go race tests across Browser HA & MCP shared-grant packages
+        run: go test -race -count=1 ./internal/statecas/... ./internal/mcp/... ./internal/controlplane/... ./authorize/... ./authenticate/... ./internal/authenticateflow/... ./pkg/identity/manager/... ./config/... ./cmd/pomerium-migrate/... ./pkg/cmd/pomerium/... ./proxy/...

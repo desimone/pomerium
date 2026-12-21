@@ -19,8 +19,10 @@ const (
 	PathOIDCUserInfo                 = "/oidc/userinfo"
 	PathPing                         = "/ping"
 	PathPomeriumAPI                  = "/.pomerium/api"
+	PathPomeriumAPIApprovals         = "/.pomerium/api/v1/approvals"
 	PathPomeriumAPILogin             = "/.pomerium/api/v1/login"
 	PathPomeriumAPIRoutes            = "/.pomerium/api/v1/routes"
+	PathPomeriumBackchannelLogout    = "/.pomerium/backchannel_logout"
 	PathPomeriumCallback             = "/.pomerium/callback"
 	PathPomeriumDashboard            = "/.pomerium"
 	PathPomeriumDeviceEnrolled       = "/.pomerium/device-enrolled"
@@ -49,6 +51,7 @@ const (
 // well known subpaths
 const (
 	SubPathAPI                   = "api"
+	SubPathBackchannelLogout     = "backchannel_logout"
 	SubPathDeviceEnrolled        = "device-enrolled"
 	SubPathIdentityBindingRevoke = "identity_binding/revoke"
 	SubPathJWT                   = "jwt"

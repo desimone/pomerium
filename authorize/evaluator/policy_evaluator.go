@@ -91,10 +91,12 @@ func MergeRuleResultsWithOr(results ...RuleResult) RuleResult {
 
 type policyQuery struct {
 	rego.PreparedEvalQuery
-	script      string
-	id          string
-	explanation string
-	remediation string
+	script              string
+	id                  string
+	explanation         string
+	remediation         string
+	isCustomRego        bool
+	usesDirectoryGroups bool
 }
 
 func (q policyQuery) checksum() string {
@@ -138,6 +140,8 @@ func (q *policyQuery) prepareQuery(ctx context.Context, store *store.Store) erro
 	}
 
 	q.PreparedEvalQuery = pq
+	q.usesDirectoryGroups = strings.Contains(q.script, `"group_ids"`) ||
+		(q.isCustomRego && strings.Contains(q.script, "get_databroker_record"))
 	return nil
 }
 
@@ -184,10 +188,11 @@ func NewPolicyEvaluator(
 			}
 
 			e.queries = append(e.queries, policyQuery{
-				script:      src,
-				id:          sp.ID,
-				explanation: sp.Explanation,
-				remediation: sp.Remediation,
+				script:       src,
+				id:           sp.ID,
+				explanation:  sp.Explanation,
+				remediation:  sp.Remediation,
+				isCustomRego: true,
 			})
 		}
 	}
@@ -222,6 +227,17 @@ func NewPolicyEvaluator(
 	}
 
 	return e, nil
+}
+
+// UsesDirectoryGroups reports whether any compiled query in this policy
+// depends on directory membership or custom Rego record lookups.
+func (e *PolicyEvaluator) UsesDirectoryGroups() bool {
+	for i := range e.queries {
+		if e.queries[i].usesDirectoryGroups {
+			return true
+		}
+	}
+	return false
 }
 
 // Evaluate evaluates the policy rego scripts.
@@ -262,6 +278,8 @@ func evaluateQuery(ctx context.Context, req *PolicyRequest, query policyQuery) (
 	defer span.End()
 	span.SetAttributes(attribute.String("script_checksum", query.checksum()))
 
+	ctx, failClosedErr := store.WithLookupErrorRecorder(ctx)
+
 	rs, err := safeEval(ctx, query.PreparedEvalQuery,
 		rego.EvalInput(req),
 		rego.EvalPrintHook(regoPrintHook{
@@ -278,6 +296,13 @@ func evaluateQuery(ctx context.Context, req *PolicyRequest, query policyQuery) (
 	res := &PolicyResponse{
 		Allow: getRuleResult("allow", rs[0].Bindings),
 		Deny:  getRuleResult("deny", rs[0].Bindings),
+	}
+	// If a fail-closed lookup error occurred (for example expired directory
+	// evidence or a storage outage during an allow, deny, or custom Rego
+	// lookup), return the error so Authorize fails closed with 503 and keeps
+	// the user's cookie instead of treating a failed lookup as an empty set.
+	if ep := failClosedErr.Load(); ep != nil && *ep != nil {
+		return nil, *ep
 	}
 	return res, nil
 }

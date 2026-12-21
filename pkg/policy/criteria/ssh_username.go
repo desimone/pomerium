@@ -102,11 +102,7 @@ func (c sshUsernameMatchesClaimCriterion) GenerateRule(_ string, data parser.Val
 		ReasonSSHUsernameOK, ReasonSSHUsernameUnauthorized,
 		body)
 
-	return rule, []*ast.Rule{
-		rules.GetSession(),
-		rules.GetUser(),
-		rules.ObjectGet(),
-	}, nil
+	return rule, claimRules(), nil
 }
 
 func SSHUsernameMatchesClaim(generator *Generator) Criterion {

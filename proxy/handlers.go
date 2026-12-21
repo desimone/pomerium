@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel"
@@ -84,6 +85,11 @@ func (p *Proxy) registerDashboardHandlers(r *mux.Router, opts *config.Options) *
 					return nil
 				}
 				return p.routesPortalJSON(w, r)
+			default:
+				if r.URL.Path == endpoints.PathPomeriumAPIApprovals ||
+					strings.HasPrefix(r.URL.Path, endpoints.PathPomeriumAPIApprovals+"/") {
+					return p.handleApprovalsAPI(w, r)
+				}
 			}
 			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 			return nil

@@ -20,6 +20,7 @@ import (
 	"github.com/pomerium/pomerium/internal/httputil"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/mcp"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/telemetry/metrics"
 	"github.com/pomerium/pomerium/internal/tsrouter"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
@@ -65,35 +66,69 @@ type Proxy struct {
 	mcp              atomic.Pointer[mcp.Handler]
 	outboundGrpcConn *grpc.CachedOutboundGRPClientConn
 	tsrouter         tsrouter.TSRouter
+
+	stateStore  statecas.Store
+	revocations *statecas.RevocationList
+	replicaID   string
+	sessions    *statecas.SessionCache
+	devices     *statecas.DeviceStore
+	records     *statecas.RecordSnapshotStore
+}
+
+// Option configures the Proxy service.
+type Option func(*Proxy)
+
+// WithStateStore wires statecas.Store, RevocationList, and SessionCache into Proxy and MCP.
+func WithStateStore(store statecas.Store, revocations *statecas.RevocationList, replicaID string, sessions *statecas.SessionCache) Option {
+	return func(p *Proxy) {
+		p.stateStore = store
+		p.revocations = revocations
+		p.replicaID = replicaID
+		p.sessions = sessions
+		if store != nil {
+			p.devices = statecas.NewDeviceStore(store, revocations)
+			p.records = statecas.NewRecordSnapshotStore(store, revocations)
+		}
+	}
 }
 
 // New takes a Proxy service from options and a validation function.
 // Function returns an error if options fail to validate.
-func New(ctx context.Context, cfg *config.Config) (*Proxy, error) {
+func New(ctx context.Context, cfg *config.Config, opts ...Option) (*Proxy, error) {
 	tracerProvider := trace.NewTracerProvider(ctx, "Proxy")
 	outboundGrpcConn := &grpc.CachedOutboundGRPClientConn{Name: "proxy"}
-	state, err := newProxyStateFromConfig(ctx, nil, tracerProvider, cfg, outboundGrpcConn)
-	if err != nil {
-		return nil, err
-	}
 
 	p := &Proxy{
 		tracerProvider:   tracerProvider,
 		logoProvider:     portal.NewLogoProvider(),
 		outboundGrpcConn: outboundGrpcConn,
-		tsrouter:         tsrouter.New(tracerProvider),
+	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	var tsOpts []tsrouter.Option
+	if p.stateStore != nil {
+		tsOpts = append(tsOpts, tsrouter.WithStateStore(p.stateStore, p.replicaID))
+	}
+	p.tsrouter = tsrouter.New(tracerProvider, tsOpts...)
+	state, err := newProxyStateFromConfig(ctx, nil, tracerProvider, cfg, outboundGrpcConn, p.sessions)
+	if err != nil {
+		return nil, err
 	}
 	p.state.Store(state)
 	p.currentConfig.Store(config.New(config.NewDefaultOptions()))
 	p.currentRouter.Store(httputil.NewRouter())
 	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagMCP) {
 		// pkg/cmd/pomerium makes http.DefaultClient trust the CAs of the current config
-		mcpHandler, err := mcp.New(
-			ctx, mcp.DefaultPrefix, cfg, p, http.DefaultClient,
+		mcpOpts := []mcp.HandlerOption{
 			mcp.WithAuthenticatorGetter(func(ctx context.Context, idpID string) (identity.Authenticator, error) {
 				return cfg.Options.GetAuthenticator(ctx, tracerProvider, idpID)
 			}),
-		)
+		}
+		if p.stateStore != nil {
+			mcpOpts = append(mcpOpts, mcp.WithGrantStore(p.stateStore, p.revocations, p.replicaID, p.sessions))
+		}
+		mcpHandler, err := mcp.New(ctx, mcp.DefaultPrefix, cfg, p, http.DefaultClient, mcpOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("proxy: failed to create mcp handler: %w", err)
 		}
@@ -129,7 +164,7 @@ func (p *Proxy) OnConfigChange(ctx context.Context, cfg *config.Config) {
 	if err := p.setHandlers(ctx, cfg.Options); err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("proxy: failed to update proxy handlers from configuration settings")
 	}
-	state, err := newProxyStateFromConfig(ctx, p.state.Load(), p.tracerProvider, cfg, p.outboundGrpcConn)
+	state, err := newProxyStateFromConfig(ctx, p.state.Load(), p.tracerProvider, cfg, p.outboundGrpcConn, p.sessions)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("proxy: failed to update proxy state from configuration settings")
 		return
@@ -138,12 +173,15 @@ func (p *Proxy) OnConfigChange(ctx context.Context, cfg *config.Config) {
 
 	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagMCP) {
 		// pkg/cmd/pomerium makes http.DefaultClient trust the CAs of the current config
-		mcpHandler, err := mcp.New(
-			ctx, mcp.DefaultPrefix, cfg, p, http.DefaultClient,
+		mcpOpts := []mcp.HandlerOption{
 			mcp.WithAuthenticatorGetter(func(ctx context.Context, idpID string) (identity.Authenticator, error) {
 				return cfg.Options.GetAuthenticator(ctx, p.tracerProvider, idpID)
 			}),
-		)
+		}
+		if p.stateStore != nil {
+			mcpOpts = append(mcpOpts, mcp.WithGrantStore(p.stateStore, p.revocations, p.replicaID, p.sessions))
+		}
+		mcpHandler, err := mcp.New(ctx, mcp.DefaultPrefix, cfg, p, http.DefaultClient, mcpOpts...)
 		if err != nil {
 			log.Ctx(ctx).Error().Err(err).Msg("proxy: failed to update mcp handler from configuration settings")
 		} else {

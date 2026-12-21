@@ -1050,3 +1050,81 @@ func TestSessionUnmarshalerInRefresh(t *testing.T) {
 	// Note: With a valid JWT, the ID token would be parsed and set on the session.
 	// See pkg/identity/manager/data_test.go TestSession_RefreshUpdate for an example with a valid JWT.
 }
+
+func TestRefreshTokenGrant_OwnerSession(t *testing.T) {
+	ctx := t.Context()
+	storage := setupTestDatabroker(ctx, t)
+	testCipher, err := cryptutil.NewAEADCipher(cryptutil.NewKey())
+	require.NoError(t, err)
+	clientID, err := storage.RegisterClient(ctx, &rfc7591v1.ClientRegistration{
+		ResponseMetadata: &rfc7591v1.Metadata{TokenEndpointAuthMethod: new("none")},
+	})
+	require.NoError(t, err)
+
+	var upstreamRefreshes int
+	srv := &Handler{
+		cipher:        testCipher,
+		storage:       storage,
+		sessionExpiry: 14 * time.Hour,
+		getAuthenticator: func(context.Context, string) (identity.Authenticator, error) {
+			return &mockAuthenticator{
+				refreshFunc: func(context.Context, *oauth2.Token, identitystate.State) (*oauth2.Token, error) {
+					upstreamRefreshes++
+					return &oauth2.Token{AccessToken: "at", RefreshToken: "rt-2", Expiry: time.Now().Add(time.Hour)}, nil
+				},
+			}, nil
+		},
+	}
+
+	refresh := func(t *testing.T, recordID, sessionID string) *oauth21proto.MCPRefreshToken {
+		t.Helper()
+		record := &oauth21proto.MCPRefreshToken{
+			Id:                   recordID,
+			UserId:               "user-1",
+			ClientId:             clientID,
+			IdpId:                "idp-1",
+			SessionId:            sessionID,
+			UpstreamRefreshToken: "rt-1",
+			IssuedAt:             timestamppb.Now(),
+			ExpiresAt:            timestamppb.New(time.Now().Add(RefreshTokenTTL)),
+		}
+		require.NoError(t, storage.PutMCPRefreshToken(ctx, record))
+		token, err := srv.CreateRefreshToken(record.Id, clientID, record.ExpiresAt.AsTime())
+		require.NoError(t, err)
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {clientID}}
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		srv.Token(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		var resp struct {
+			RefreshToken string `json:"refresh_token"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		code, err := srv.DecryptRefreshToken(resp.RefreshToken, clientID)
+		require.NoError(t, err)
+		next, err := storage.GetMCPRefreshToken(ctx, code.Id)
+		require.NoError(t, err)
+		return next
+	}
+
+	owner := session.Create("idp-1", "browser-session", "user-1", time.Now(), 14*time.Hour)
+	owner.OauthToken = &session.OAuthToken{RefreshToken: "rt-1"}
+	_, err = storage.PutSession(ctx, owner)
+	require.NoError(t, err)
+
+	t.Run("owner session exists", func(t *testing.T) {
+		upstreamRefreshes = 0
+		next := refresh(t, "record-owned", owner.Id)
+		assert.Equal(t, owner.Id, next.SessionId)
+		assert.Zero(t, upstreamRefreshes, "the provider refresh token belongs to the owner session")
+	})
+	t.Run("owner session gone", func(t *testing.T) {
+		upstreamRefreshes = 0
+		next := refresh(t, "record-orphaned", "deleted-session")
+		assert.Equal(t, 1, upstreamRefreshes)
+		assert.NotEqual(t, "deleted-session", next.SessionId)
+		assert.Equal(t, "rt-2", next.UpstreamRefreshToken)
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClaims_Flatten(t *testing.T) {
@@ -30,4 +31,17 @@ func TestClaims_Flatten(t *testing.T) {
 func TestFlattenedClaims_ToPB_JSONNumber(t *testing.T) {
 	pb := FlattenedClaims{"exp": {json.Number("1754071824")}}.ToPB()
 	assert.Equal(t, float64(1754071824), pb["exp"].GetValues()[0].GetNumberValue())
+}
+
+func TestSessionClaims_UserInfoClaimKeys(t *testing.T) {
+	var claims SessionClaims
+	claims.SetRawIDToken("ID_TOKEN")
+	for _, response := range []string{
+		`{"sub":"1","tenant":"a"}`,
+		`{"sub":"1","team":{"name":"x"}}`,
+		`{"email":"a@example.com"}`,
+	} {
+		require.NoError(t, json.Unmarshal([]byte(response), &claims))
+	}
+	assert.Equal(t, []string{"sub", "team.name", "email"}, claims.UserInfoClaimKeys)
 }

@@ -7,6 +7,7 @@ import (
 	"net/url"
 
 	"github.com/pomerium/pomerium/internal/log"
+	"github.com/pomerium/pomerium/internal/statecas"
 )
 
 // RefreshRoutes performs an upstream OAuth2 refresh_token grant for the current user on
@@ -85,6 +86,25 @@ func (srv *Handler) refreshRoute(ctx context.Context, userID, routeURL string) e
 	info, ok := srv.hosts.GetServerHostInfo(hostname)
 	if !ok || info.RouteID == "" || info.UpstreamURL == "" {
 		return errors.New("route does not use an upstream OAuth token")
+	}
+
+	if srv.grantCoord != nil {
+		tok, err := srv.grantCoord.ResolveToken(
+			ctx, userID, info.RouteID, info.UpstreamURL, info.ConfigClientSecret(), true,
+		)
+		switch {
+		case errors.Is(err, errTokenNotRefreshable):
+			return errors.New("token cannot be refreshed: the upstream authorization server did not issue a refresh token")
+		case errors.Is(err, errUpstreamTokenCleared):
+			return errors.New("the upstream authorization server rejected the refresh token, reconnect required")
+		case errors.Is(err, statecas.ErrGrantUncertain):
+			return errors.New("the upstream refresh outcome was unknown; your current access token remains usable until it expires, reconnect required to renew")
+		case err != nil:
+			return errors.New("temporary failure refreshing the upstream token, try again")
+		case tok == nil:
+			return errors.New("route is not connected")
+		}
+		return nil
 	}
 
 	token, err := srv.storage.GetUpstreamMCPToken(ctx, userID, info.RouteID, info.UpstreamURL)

@@ -115,6 +115,14 @@ func (x *Session) AddClaims(claims identity.FlattenedClaims) {
 	maps.Copy(x.Claims, claims.ToPB())
 }
 
+// GetIDPSessionID returns the issuer's session identifier for back-channel logout.
+func (x *Session) GetIDPSessionID() string {
+	if values := x.GetClaims()["sid"].GetValues(); len(values) > 0 {
+		return values[0].GetStringValue()
+	}
+	return ""
+}
+
 // SetRawIDToken sets the raw id token.
 func (x *Session) SetRawIDToken(rawIDToken string) {
 	x.IdToken, _ = ParseIDToken(rawIDToken)

@@ -25,6 +25,7 @@ import (
 
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/databroker"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/tsrouter"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
 	databrokerpb "github.com/pomerium/pomerium/pkg/grpc/databroker"
@@ -114,6 +115,94 @@ func TestTSRouter(t *testing.T) {
 		assert.Equal(c, http.StatusOK, res.StatusCode)
 		assert.Equal(c, "hello from pomerium", string(body))
 	}, 30*time.Second, 250*time.Millisecond)
+}
+
+func TestTSRouter_StateCAS_NoDataBroker(t *testing.T) {
+	controlURL := startControl(t)
+
+	st, err := statecas.OpenSQLite("memory://")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	pomerium := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "hello from statecas pomerium")
+	}))
+	t.Cleanup(pomerium.Close)
+
+	cfg := &config.Config{
+		Options: config.NewDefaultOptions(),
+	}
+	cfg.Options.Addr = pomerium.Listener.Addr().String()
+	cfg.Options.SharedKey = cryptutil.NewBase64Key()
+	cfg.Options.DataBroker.StorageType = config.StorageNoneName
+	cfg.Options.StateStorageDSN = "file://" + t.TempDir()
+	cfg.Options.RuntimeFlags = config.RuntimeFlags{config.RuntimeFlagTailscale: true}
+	cfg.Options.TailscaleListeners = nullable.From([]config.TailscaleListenerSettings{{
+		Hostname:   nullable.From("pomerium-statecas"),
+		ControlURL: nullable.From(controlURL),
+		Ephemeral:  nullable.From(true),
+		ListenAddr: nullable.From(":443"),
+	}})
+
+	routerA := tsrouter.New(noop.NewTracerProvider(),
+		tsrouter.WithDirectory(t.TempDir()),
+		tsrouter.WithStateStore(st, "replica-a"),
+	)
+	go routerA.Run(t.Context())
+	routerA.OnConfigChange(cfg)
+
+	client := &tsnet.Server{
+		Dir:        t.TempDir(),
+		ControlURL: controlURL,
+		Hostname:   "client-statecas",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	_, err = client.Up(t.Context())
+	require.NoError(t, err)
+
+	waitForHomeDERPConnected(t, client)
+
+	lc, err := client.LocalClient()
+	require.NoError(t, err)
+
+	var routerIP netip.Addr
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		st, err := lc.Status(t.Context())
+		require.NoError(c, err)
+		for _, peer := range st.Peer {
+			if peer.HostName == "pomerium-statecas" && len(peer.TailscaleIPs) > 0 && peer.Relay != "" {
+				routerIP = peer.TailscaleIPs[0]
+				return
+			}
+		}
+		assert.Fail(c, "statecas router node not found in tailnet peers")
+	}, 30*time.Second, 100*time.Millisecond)
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext:     client.Dial,
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		Timeout: time.Second,
+	}
+	u := "https://" + net.JoinHostPort(routerIP.String(), "443") + "/"
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		res, err := httpClient.Get(u)
+		require.NoError(c, err)
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		require.NoError(c, err)
+		assert.Equal(c, http.StatusOK, res.StatusCode)
+		assert.Equal(c, "hello from statecas pomerium", string(body))
+	}, 30*time.Second, 250*time.Millisecond)
+
+	// Verify state keys were persisted in statecas (not DataBroker).
+	entries, err := st.List(t.Context(), "tailscale/pomerium-statecas/", "", 100)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries, "expected Tailscale listener state persisted in statecas")
 }
 
 // startControl runs an in-process tailscale control server with its own DERP

@@ -185,45 +185,23 @@ func (srv *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Check existing upstream token — skip discovery if we already have a valid one.
-		token, tokenErr := srv.storage.GetUpstreamMCPToken(ctx, userID, info.RouteID, info.UpstreamURL)
-		if tokenErr != nil && status.Code(tokenErr) != codes.NotFound {
-			log.Ctx(ctx).Error().Err(tokenErr).Msg("mcp/authorize: failed to get upstream MCP token")
+		// Check existing upstream token (and silently refresh if expired) — skip discovery if usable.
+		token, tokenErr := srv.resolveUpstreamToken(ctx, userID, info)
+		if tokenErr != nil {
+			log.Ctx(ctx).Error().Err(tokenErr).Msg("mcp/authorize: failed to resolve upstream MCP token")
 			if delErr := srv.storage.DeleteAuthorizationRequest(ctx, authReqID); delErr != nil {
 				log.Ctx(ctx).Warn().Err(delErr).Str("id", authReqID).Msg("mcp/authorize: failed to clean up authorization request")
 			}
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		if tokenErr == nil && token != nil && (token.ExpiresAt == nil || token.ExpiresAt.AsTime().After(time.Now())) {
+		if token != nil {
 			log.Ctx(ctx).Debug().
 				Str("user_id", userID).
 				Str("route_id", info.RouteID).
 				Msg("mcp/authorize: user has valid upstream token, issuing auth code directly")
 			srv.AuthorizationResponse(ctx, w, r, authReqID, v)
 			return
-		}
-
-		if tokenErr == nil && token != nil {
-			refreshErr := srv.tryRefreshExpiredUpstreamToken(ctx, token, info)
-			switch {
-			case errors.Is(refreshErr, errUpstreamTokenCleared):
-				// Fall through to interactive re-auth.
-			case refreshErr != nil:
-				// The refresh site already logged the failure.
-				if delErr := srv.storage.DeleteAuthorizationRequest(ctx, authReqID); delErr != nil {
-					log.Ctx(ctx).Warn().Err(delErr).Str("id", authReqID).Msg("mcp/authorize: failed to clean up authorization request")
-				}
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			default:
-				log.Ctx(ctx).Info().
-					Str("user_id", userID).
-					Str("route_id", info.RouteID).
-					Msg("mcp/authorize: refreshed expired upstream token, issuing auth code directly")
-				srv.AuthorizationResponse(ctx, w, r, authReqID, v)
-				return
-			}
 		}
 
 		// Resolve upstream auth via pending state or proactive discovery.

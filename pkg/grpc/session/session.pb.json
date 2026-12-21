@@ -600,6 +600,30 @@
               "isoneof": true,
               "oneofdecl": "_impersonate_session_id",
               "defaultValue": ""
+            },
+            {
+              "name": "user_info_claim_keys",
+              "description": "Flattened keys supplied by UserInfo, replaced together on its next response.",
+              "label": "repeated",
+              "type": "string",
+              "longType": "string",
+              "fullType": "string",
+              "ismap": false,
+              "isoneof": false,
+              "oneofdecl": "",
+              "defaultValue": ""
+            },
+            {
+              "name": "user_info_checked_at",
+              "description": "When Core started the last user info request that the provider answered.",
+              "label": "",
+              "type": "Timestamp",
+              "longType": "google.protobuf.Timestamp",
+              "fullType": "google.protobuf.Timestamp",
+              "ismap": false,
+              "isoneof": false,
+              "oneofdecl": "",
+              "defaultValue": ""
             }
           ]
         },

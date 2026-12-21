@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/pomerium/pomerium/internal/log"
 	oauth21proto "github.com/pomerium/pomerium/internal/oauth21/gen"
+	"github.com/pomerium/pomerium/internal/statecas"
 )
 
 // ClientOAuthCallback handles the redirect back from an upstream authorization server
@@ -155,7 +157,8 @@ func (srv *Handler) ClientOAuthCallback(w http.ResponseWriter, r *http.Request) 
 		Str("client_id", pending.ClientId).
 		Msg("mcp/client-oauth-callback: exchanging authorization code for token")
 
-	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pending.TokenEndpoint, strings.NewReader(data.Encode()))
+	traceCtx, traceState := statecas.TrackHTTPRequestSent(ctx)
+	tokenReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, pending.TokenEndpoint, strings.NewReader(data.Encode()))
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("mcp/client-oauth-callback: failed to create token request")
 		http.Error(w, "Internal error", http.StatusInternalServerError)
@@ -163,10 +166,30 @@ func (srv *Handler) ClientOAuthCallback(w http.ResponseWriter, r *http.Request) 
 	}
 	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
+	sentAt := time.Now().UTC()
 	tokenResp, err := exchangeToken(srv.httpClient, tokenReq)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("mcp/client-oauth-callback: token exchange failed")
+		var statusCode int
+		var retryAfter time.Duration
+		if te, ok := errors.AsType[*tokenEndpointError](err); ok {
+			statusCode = te.StatusCode
+			retryAfter = te.RetryAfter
+		}
+		exErr := statecas.ClassifyTokenExchangeError(statusCode, traceState, retryAfter, err)
+		if exErr.Outcome == statecas.OutcomeNotSent && statusCode == 0 {
+			// The authorization code was not sent on the wire: keep the pending
+			// login so the user can retry without losing the authorization flow.
+			http.Error(w, "Token exchange temporarily unavailable; please retry", http.StatusServiceUnavailable)
+			return
+		}
+		// After sending the single-use authorization code, delete pending state
+		// so the code is never resent on an unknown outcome or refusal.
 		_ = srv.storage.DeletePendingUpstreamAuth(ctx, pending.UserId, pending.DownstreamHost)
+		if exErr.Outcome == statecas.OutcomeUnknown {
+			http.Error(w, "Token exchange outcome unknown; please start a new connection", http.StatusBadGateway)
+			return
+		}
 		http.Error(w, "Token exchange failed", http.StatusBadGateway)
 		return
 	}
@@ -181,7 +204,6 @@ func (srv *Handler) ClientOAuthCallback(w http.ResponseWriter, r *http.Request) 
 	// Note: ClientSecret is intentionally NOT stored in the per-user token record.
 	// The admin-configured client_secret is read from route config at refresh time
 	// (single source of truth) rather than replicated in every user's token.
-	now := time.Now()
 	upstreamToken := &oauth21proto.UpstreamMCPToken{
 		UserId:                    pending.UserId,
 		RouteId:                   pending.RouteId,
@@ -189,7 +211,7 @@ func (srv *Handler) ClientOAuthCallback(w http.ResponseWriter, r *http.Request) 
 		AccessToken:               tokenResp.AccessToken,
 		RefreshToken:              tokenResp.RefreshToken,
 		TokenType:                 tokenResp.TokenType,
-		IssuedAt:                  timestamppb.New(now),
+		IssuedAt:                  timestamppb.New(sentAt),
 		Scopes:                    pending.Scopes,
 		ClientId:                  pending.ClientId,
 		AuthorizationServerIssuer: pending.AuthorizationServerIssuer,
@@ -198,7 +220,10 @@ func (srv *Handler) ClientOAuthCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if tokenResp.ExpiresIn > 0 {
-		upstreamToken.ExpiresAt = timestamppb.New(now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second))
+		exp := statecas.EffectiveTokenExpiry(sentAt, time.Duration(tokenResp.ExpiresIn)*time.Second, tokenResp.AccessToken)
+		upstreamToken.ExpiresAt = timestamppb.New(exp)
+	} else if jwtExp := statecas.JWTExpiry(tokenResp.AccessToken); !jwtExp.IsZero() {
+		upstreamToken.ExpiresAt = timestamppb.New(jwtExp)
 	}
 
 	if err := srv.storage.PutUpstreamMCPToken(ctx, upstreamToken); err != nil {

@@ -36,9 +36,24 @@ builds:
       - -s -w
       - -X github.com/pomerium/pomerium/internal/version.officialBuild=1
 
+  - id: pomerium-migrate
+    main: ./cmd/pomerium-migrate
+    binary: pomerium-migrate
+    goarch:
+      - arm64
+    goos:
+      - darwin
+
+    ldflags:
+      - -s -w
+      - -X github.com/pomerium/pomerium/internal/version.officialBuild=1
+
 notarize:
   macos:
     - enabled: true
+      ids:
+        - pomerium
+        - pomerium-migrate
       sign:
         certificate: "{{ .Env.MACOS_SIGN_P12 }}"
         password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
@@ -54,6 +69,7 @@ archives:
     id: pomerium
     ids:
       - pomerium
+      - pomerium-migrate
     files:
       - src: licenses/POMERIUM-COMMUNITY-LICENSE-1.0.txt
         dst: LICENSE

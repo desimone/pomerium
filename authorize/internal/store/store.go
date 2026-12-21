@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -215,6 +216,29 @@ func (s *Store) GetDataBrokerRecordOption() func(*rego.Rego) {
 	})
 }
 
+// ErrFailClosedLookup marks a querier error that MUST fail closed for the
+// evaluating policy (even when an allow rule succeeded and a deny rule queried
+// missing or stale directory membership).
+var ErrFailClosedLookup = errors.New("authorize/store: fail-closed record lookup")
+
+type lookupErrorRecorderKey struct{}
+
+// WithLookupErrorRecorder attaches a per-query fail-closed lookup error slot to ctx.
+func WithLookupErrorRecorder(ctx context.Context) (context.Context, *atomic.Pointer[error]) {
+	slot := new(atomic.Pointer[error])
+	return context.WithValue(ctx, lookupErrorRecorderKey{}, slot), slot
+}
+
+func recordFailClosedLookup(ctx context.Context, err error) {
+	if err == nil || !errors.Is(err, ErrFailClosedLookup) {
+		return
+	}
+	if slot, ok := ctx.Value(lookupErrorRecorderKey{}).(*atomic.Pointer[error]); ok && slot != nil {
+		e := err
+		slot.CompareAndSwap(nil, &e)
+	}
+}
+
 func (s *Store) GetDataBrokerRecord(ctx context.Context, recordType, recordIDOrIndex string) proto.Message {
 	req := &databroker.QueryRequest{
 		Type:  recordType,
@@ -225,6 +249,7 @@ func (s *Store) GetDataBrokerRecord(ctx context.Context, recordType, recordIDOrI
 	res, err := storage.GetQuerier(ctx).Query(ctx, req, grpc.WaitForReady(true))
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("authorize/store: error retrieving record")
+		recordFailClosedLookup(ctx, err)
 		return nil
 	}
 

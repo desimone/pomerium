@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/databrokerutil"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/grpc/session"
@@ -253,6 +254,10 @@ type StreamAccessRequestManager struct {
 	client databroker.ClientGetter
 	done   chan struct{}
 
+	approval  *statecas.ApprovalCoordinator
+	sessions  *statecas.SessionCache
+	replicaID string
+
 	requestCache        *accessRequestCache
 	localWaitingStreams *localWaitingStreams
 
@@ -261,6 +266,12 @@ type StreamAccessRequestManager struct {
 }
 
 var streamAccessRequestTypeURL = protoutil.GetTypeURL(&session.StreamAccessRequest{})
+
+// FormatStreamAccessAction returns the canonical action identifier bound to a
+// four-eyes stream access approval.
+func FormatStreamAccessAction(protocol, routeID string) string {
+	return fmt.Sprintf("%s:%s", protocol, routeID)
+}
 
 func NewStreamAccessRequestManager(client databroker.ClientGetter) *StreamAccessRequestManager {
 	m := &StreamAccessRequestManager{
@@ -274,8 +285,41 @@ func NewStreamAccessRequestManager(client databroker.ClientGetter) *StreamAccess
 	return m
 }
 
+// NewStateCASStreamAccessRequestManager creates a leaderless four-eyes stream
+// access request manager backed directly by statecas.ApprovalCoordinator with
+// zero DataBroker syncers or RPCs.
+func NewStateCASStreamAccessRequestManager(store statecas.Store, sessions *statecas.SessionCache, replicaID string) *StreamAccessRequestManager {
+	if replicaID == "" {
+		replicaID = "replica"
+	}
+	ready := make(chan struct{})
+	close(ready)
+	return &StreamAccessRequestManager{
+		done: make(chan struct{}),
+		approval: &statecas.ApprovalCoordinator{
+			ReplicaID:    replicaID,
+			Store:        store,
+			PollInterval: 50 * time.Millisecond,
+		},
+		sessions:            sessions,
+		replicaID:           replicaID,
+		startTime:           time.Now(),
+		requestCache:        newAccessRequestCache(),
+		localWaitingStreams: newLocalWaitingStreams(),
+		waitForInitialSync:  ready,
+	}
+}
+
 func (m *StreamAccessRequestManager) Run(ctx context.Context) error {
 	defer close(m.done)
+	if m.approval != nil {
+		<-ctx.Done()
+		m.localWaitingStreams.Range(func(_ string, req *inflightAccessRequest) bool {
+			req.Cancel()
+			return true
+		})
+		return context.Cause(ctx)
+	}
 	eg, ctxca := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		syncer := NewFailoverTolerantSyncer(
@@ -292,6 +336,9 @@ func (m *StreamAccessRequestManager) Run(ctx context.Context) error {
 }
 
 func (m *StreamAccessRequestManager) DoRequest(streamCtx context.Context, timeout time.Duration, params *session.StreamAccessRequestParams) (returnedReply AccessRequestReply, returnedErr error) {
+	if m.approval != nil {
+		return m.doRequestStateCAS(streamCtx, timeout, params)
+	}
 	streamID := params.StreamId
 	recordID := fmt.Sprintf("%x", streamID)
 
@@ -644,6 +691,190 @@ func (m *StreamAccessRequestManager) UpdateRecords(ctx context.Context, serverVe
 						Msg("canceling stream access request due to internal data loss or duplicate request ID")
 					stream.Cancel()
 				})
+			}
+		}
+	}
+}
+
+func (m *StreamAccessRequestManager) doRequestStateCAS(
+	streamCtx context.Context,
+	timeout time.Duration,
+	params *session.StreamAccessRequestParams,
+) (AccessRequestReply, error) {
+	if params == nil {
+		return AccessRequestReply{}, status.Error(codes.InvalidArgument, "missing stream access request parameters")
+	}
+	select {
+	case <-m.done:
+		return AccessRequestReply{}, status.Errorf(codes.Unavailable, "server stopped")
+	default:
+	}
+
+	recordID := fmt.Sprintf("%x", params.StreamId)
+	action := FormatStreamAccessAction(params.Protocol, params.RouteId)
+	deadline := time.Now().UTC().Add(timeout)
+	streamCtxWithDeadline, ca := context.WithDeadline(streamCtx, deadline)
+	defer ca()
+
+	lg := log.Ctx(streamCtx).With().
+		Str("protocol", params.Protocol).
+		Str("session-id", params.SessionId).
+		Str("user-id", params.UserId).
+		Str("request-id", recordID).
+		Str("action", action).
+		Str("cluster-id", params.ClusterId).
+		Str("timeout", timeout.String()).
+		Logger()
+
+	replyC := make(chan AccessRequestReply, 1)
+	if !m.localWaitingStreams.Add(recordID, &inflightAccessRequest{
+		params:  params,
+		reply:   replyC,
+		created: true,
+	}) {
+		return AccessRequestReply{}, status.Errorf(codes.Internal, "duplicate access request for stream %d", params.StreamId)
+	}
+	defer m.localWaitingStreams.Delete(recordID)
+
+	var requesterEmail string
+	if m.sessions != nil && params.SessionId != "" {
+		sCtx, sCancel := context.WithTimeout(streamCtxWithDeadline, 500*time.Millisecond)
+		if view, err := m.sessions.ByID(sCtx, params.SessionId, 1); err == nil {
+			requesterEmail = view.Email()
+		}
+		sCancel()
+	}
+
+	createCtx, createCancel := context.WithTimeout(streamCtxWithDeadline, 2*time.Second)
+	err := m.approval.Create(createCtx, statecas.ApprovalRecord{
+		ID:             recordID,
+		Requester:      params.UserId,
+		RequesterEmail: requesterEmail,
+		SessionID:      params.SessionId,
+		Protocol:       params.Protocol,
+		RouteID:        params.RouteId,
+		ClusterID:      params.ClusterId,
+		Action:         action,
+		ExpiresAt:      deadline,
+	})
+	createCancel()
+	if err != nil {
+		if errors.Is(err, statecas.ErrConflict) {
+			return AccessRequestReply{}, status.Errorf(codes.Internal, "duplicate access request for stream %d", params.StreamId)
+		}
+		lg.Err(err).Msg("ssh: error creating statecas four-eyes approval record")
+		return AccessRequestReply{}, status.Errorf(codes.Unavailable, "error creating access request")
+	}
+
+	lg.Info().Msg("ssh: statecas four-eyes access request created")
+
+	waitCtx, waitCancel := context.WithCancel(streamCtxWithDeadline)
+	defer waitCancel()
+
+	type waitResult struct {
+		rec statecas.ApprovalRecord
+		err error
+	}
+	waitC := make(chan waitResult, 1)
+	go func() {
+		rec, werr := m.approval.WaitAndConsumeSingleUse(waitCtx, recordID, params.UserId, action, fmt.Sprintf("%s:%s", m.replicaID, recordID))
+		waitC <- waitResult{rec: rec, err: werr}
+	}()
+
+	cancelPending := func(reason string) {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = m.approval.CancelIfPending(cCtx, recordID, reason)
+		cCancel()
+	}
+
+	var hadSessionBinding bool
+	var bindingStore *statecas.SSHBindingStore
+	if m.approval != nil && m.approval.Store != nil && params.SessionId != "" {
+		bindingStore = &statecas.SSHBindingStore{Store: m.approval.Store}
+		bCtx, bCancel := context.WithTimeout(streamCtxWithDeadline, 500*time.Millisecond)
+		if sbs, _, berr := bindingStore.ListAll(bCtx); berr == nil {
+			for _, e := range sbs {
+				if !e.Revoked && e.Binding != nil && e.Binding.GetSessionId() == params.SessionId {
+					hadSessionBinding = true
+					break
+				}
+			}
+		}
+		bCancel()
+	}
+
+	revokeTicker := time.NewTicker(200 * time.Millisecond)
+	defer revokeTicker.Stop()
+
+	for {
+		select {
+		case <-m.done:
+			waitCancel()
+			cancelPending("server shutting down")
+			return AccessRequestReply{}, status.Error(codes.Canceled, "server shutting down")
+		case reply := <-replyC:
+			waitCancel()
+			cancelPending("session revoked")
+			return reply, nil
+		case <-revokeTicker.C:
+			if m.sessions != nil && params.SessionId != "" {
+				cCtx, cCancel := context.WithTimeout(streamCtxWithDeadline, 500*time.Millisecond)
+				_, serr := m.sessions.Refresh(cCtx, params.SessionId)
+				cCancel()
+				if errors.Is(serr, statecas.ErrNotFound) || errors.Is(serr, statecas.ErrSessionRevoked) || errors.Is(serr, statecas.ErrSessionExpired) {
+					waitCancel()
+					cancelPending("session revoked")
+					return AccessRequestReply{Approved: false}, nil
+				}
+			}
+			if hadSessionBinding && bindingStore != nil {
+				bCtx, bCancel := context.WithTimeout(streamCtxWithDeadline, 500*time.Millisecond)
+				sbs, _, berr := bindingStore.ListAll(bCtx)
+				bCancel()
+				if berr == nil {
+					found := false
+					for _, e := range sbs {
+						if !e.Revoked && e.Binding != nil && e.Binding.GetSessionId() == params.SessionId {
+							found = true
+							break
+						}
+					}
+					if !found {
+						waitCancel()
+						cancelPending("session binding revoked")
+						return AccessRequestReply{Approved: false}, nil
+					}
+				}
+			}
+		case <-streamCtxWithDeadline.Done():
+			waitCancel()
+			cause := context.Cause(streamCtxWithDeadline)
+			if errors.Is(cause, context.DeadlineExceeded) {
+				lg.Info().Msg("ssh: stream access request denied (request expired)")
+				return AccessRequestReply{}, status.Error(codes.DeadlineExceeded, "access request expired")
+			}
+			cancelPending("stream canceled")
+			return AccessRequestReply{}, status.FromContextError(cause).Err()
+		case res := <-waitC:
+			switch {
+			case res.err == nil:
+				lg.Info().Str("approver", res.rec.Approver).Str("approver-email", res.rec.ApproverEmail).Msg("ssh: statecas four-eyes access request approved and consumed")
+				return AccessRequestReply{Approved: true, Metadata: res.rec.Metadata}, nil
+			case errors.Is(res.err, statecas.ErrApprovalDenied):
+				lg.Info().Str("approver", res.rec.Approver).Str("reason", res.rec.Reason).Msg("ssh: statecas four-eyes access request denied")
+				return AccessRequestReply{Approved: false, Metadata: res.rec.Metadata}, nil
+			case errors.Is(res.err, statecas.ErrApprovalExpired), errors.Is(res.err, context.DeadlineExceeded):
+				return AccessRequestReply{}, status.Error(codes.DeadlineExceeded, "access request expired")
+			case errors.Is(res.err, statecas.ErrSelfApprovalForbidden),
+				errors.Is(res.err, statecas.ErrApprovalBindingMismatch),
+				errors.Is(res.err, statecas.ErrConflict):
+				return AccessRequestReply{}, status.Errorf(codes.PermissionDenied, "%v", res.err)
+			default:
+				if streamCtx.Err() != nil {
+					cancelPending("stream canceled")
+					return AccessRequestReply{}, status.FromContextError(context.Cause(streamCtx)).Err()
+				}
+				return AccessRequestReply{}, status.Errorf(codes.Unavailable, "access request unavailable: %v", res.err)
 			}
 		}
 	}

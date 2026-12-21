@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/pomerium/pomerium/internal/events"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/registry"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/version"
 	"github.com/pomerium/pomerium/pkg/contextutil"
 	derivecert_config "github.com/pomerium/pomerium/pkg/derivecert/config"
@@ -147,18 +150,23 @@ func (p *Pomerium) Start(ctx context.Context, tracerProvider oteltrace.TracerPro
 		return err
 	}
 
-	src = databroker.NewConfigSource(ctx, tracerProvider, src, databroker.EnableConfigValidation(true))
+	noLegacyDB := src.GetConfig().Options.LegacyDataBrokerDisabled()
+	if !noLegacyDB {
+		src = databroker.NewConfigSource(ctx, tracerProvider, src, databroker.EnableConfigValidation(true))
+	}
 	_ = config.NewLogManager(ctx, src)
 
 	// trigger changes when underlying files are changed
 	src = config.NewFileWatcherSource(ctx, src)
 
-	// possibly run the embedded enterprise console
-	enterpriseManager := enterprise.New(ctx, src)
-	context.AfterFunc(ctx, func() {
-		enterpriseManager.Close()
-	})
-	src = enterpriseManager
+	if !noLegacyDB {
+		// possibly run the embedded enterprise console
+		enterpriseManager := enterprise.New(ctx, src)
+		context.AfterFunc(ctx, func() {
+			enterpriseManager.Close()
+		})
+		src = enterpriseManager
+	}
 
 	src, err = autocert.New(ctx, src)
 	if err != nil {
@@ -180,6 +188,65 @@ func (p *Pomerium) Start(ctx context.Context, tracerProvider oteltrace.TracerPro
 	cfg := src.GetConfig()
 	src.OnConfigChange(ctx, p.updateTraceClient)
 
+	// Open the optional CAS state store, revocation list, and disposable SQLite
+	// session projection when state_storage_dsn is configured.
+	var (
+		sessions    *statecas.SessionCache
+		stateStore  statecas.Store
+		revocations *statecas.RevocationList
+		replicaID   string
+	)
+	if cfg.Options.StateStorageDSN != "" {
+		sharedKey, keyErr := cfg.Options.GetSharedKey()
+		if keyErr != nil {
+			return fmt.Errorf("statecas: shared key required: %w", keyErr)
+		}
+		fallbackKeys, fbErr := cfg.Options.GetStateFallbackKeys()
+		if fbErr != nil {
+			return fmt.Errorf("statecas: fallback keys: %w", fbErr)
+		}
+		stateStore, err = statecas.Open(ctx, cfg.Options.StateStorageDSN, statecas.OpenOptions{
+			Prefix:          cfg.Options.StateStoragePrefix,
+			EncryptionKey:   sharedKey,
+			EncryptionKeyID: cfg.Options.StateEncryptionKeyID,
+			FallbackKeys:    fallbackKeys,
+		})
+		if err != nil {
+			return fmt.Errorf("opening state storage %s: %w", redactDSN(cfg.Options.StateStorageDSN), err)
+		}
+		context.AfterFunc(ctx, func() {
+			_ = stateStore.Close()
+		})
+		syncInterval := cfg.Options.StateRevocationSyncInterval
+		if syncInterval <= 0 {
+			syncInterval = 5 * time.Second
+		}
+		maxStaleness := cfg.Options.StateRevocationMaxStaleness
+		if maxStaleness <= 0 {
+			maxStaleness = 30 * time.Second
+		}
+		revocations = statecas.NewShardedRevocationList(stateStore, cfg.Options.StateRevocationShards, syncInterval, maxStaleness, true)
+		if _, serr := revocations.SyncOnce(ctx); serr != nil {
+			return fmt.Errorf("statecas: initial revocation list sync failed: %w", serr)
+		}
+		if _, derr := statecas.VerifyDeploymentReadyWithRevocations(ctx, stateStore, revocations); derr != nil {
+			return fmt.Errorf("statecas: deployment verification failed: %w", derr)
+		}
+		revocations.StartBackgroundSync(ctx)
+		if cfg.Options.DataBroker.StorageType != config.StoragePostgresName {
+			sessions, err = statecas.NewSessionCache(ctx, revocations)
+			if err != nil {
+				return err
+			}
+			sessions.ConfigureRetention(cfg.Options.StateStrictIdleTimeout, cfg.Options.CookieExpire)
+			src.OnConfigChange(ctx, func(_ context.Context, cfg *config.Config) {
+				sessions.ConfigureRetention(cfg.Options.StateStrictIdleTimeout, cfg.Options.CookieExpire)
+			})
+		}
+		host, _ := os.Hostname()
+		replicaID = fmt.Sprintf("%s-%d", host, os.Getpid())
+	}
+
 	analyticsReporter := analytics.New()
 	src.OnConfigChange(ctx, func(_ context.Context, cfg *config.Config) {
 		analyticsReporter.UpdateConfig(cfg)
@@ -188,6 +255,9 @@ func (p *Pomerium) Start(ctx context.Context, tracerProvider oteltrace.TracerPro
 
 	// setup the control plane
 	cpOpts := append([]controlplane.Option{controlplane.WithStartTime(startTime)}, p.controlPlaneServerOptions...)
+	if stateStore != nil {
+		cpOpts = append(cpOpts, controlplane.WithStateStore(stateStore, revocations, replicaID))
+	}
 	controlPlane, err := controlplane.NewServer(
 		ctx,
 		cfg,
@@ -233,33 +303,58 @@ func (p *Pomerium) Start(ctx context.Context, tracerProvider oteltrace.TracerPro
 	controlPlaneChecks := []health.Check{}
 	if config.IsAuthenticate(src.GetConfig().Options.Services) {
 		controlPlaneChecks = append(controlPlaneChecks, health.AuthenticateService)
-		if err := setupAuthenticate(ctx, src, controlPlane, p.authenticateServiceOptions...); err != nil {
+		authOpts := append([]authenticate.Option(nil), p.authenticateServiceOptions...)
+		if revocations != nil {
+			authOpts = append(authOpts, authenticate.WithRevocations(revocations), authenticate.WithSessionCache(sessions))
+		}
+		if stateStore != nil {
+			authOpts = append(authOpts, authenticate.WithStateStore(stateStore))
+		}
+		if err := setupAuthenticate(ctx, src, controlPlane, authOpts...); err != nil {
 			return err
 		}
 	}
 	var authorizeServer *authorize.Authorize
 	if config.IsAuthorize(src.GetConfig().Options.Services) {
-		authorizeServer, err = setupAuthorize(ctx, src, controlPlane, p.authorizeServerOptions...)
+		authzOpts := append([]authorize.Option(nil), p.authorizeServerOptions...)
+		if revocations != nil {
+			authzOpts = append(authzOpts, authorize.WithRevocations(revocations), authorize.WithSessionCache(sessions))
+		}
+		if stateStore != nil {
+			authzOpts = append(authzOpts, authorize.WithStateStore(stateStore, replicaID))
+		}
+		authorizeServer, err = setupAuthorize(ctx, src, controlPlane, authzOpts...)
 		if err != nil {
 			return err
 		}
+		if cfg.Options.InspectSocketPath != "" {
+			if err := ServeInspectSocket(ctx, cfg.Options.InspectSocketPath, authorizeServer, controlPlane); err != nil {
+				return fmt.Errorf("starting inspect socket: %w", err)
+			}
+		}
 	}
 	var dataBrokerServer *databroker_service.DataBroker
-	if config.IsDataBroker(src.GetConfig().Options.Services) {
+	if config.IsDataBroker(src.GetConfig().Options.Services) && !noLegacyDB {
 		dataBrokerServer, err = setupDataBroker(ctx, src, controlPlane, eventsMgr, analyticsReporter, p.databrokerServerOptions...)
 		if err != nil {
 			return fmt.Errorf("setting up databroker: %w", err)
 		}
 	}
 
-	if err = setupRegistryReporter(ctx, tracerProvider, src); err != nil {
-		return fmt.Errorf("setting up registry reporter: %w", err)
+	if !noLegacyDB {
+		if err = setupRegistryReporter(ctx, tracerProvider, src); err != nil {
+			return fmt.Errorf("setting up registry reporter: %w", err)
+		}
 	}
 
 	var proxyServer *proxy.Proxy
 	if config.IsProxy(src.GetConfig().Options.Services) {
 		controlPlaneChecks = append(controlPlaneChecks, health.ProxyService)
-		proxyServer, err = setupProxy(ctx, src, controlPlane)
+		var proxyOpts []proxy.Option
+		if stateStore != nil {
+			proxyOpts = append(proxyOpts, proxy.WithStateStore(stateStore, revocations, replicaID, sessions))
+		}
+		proxyServer, err = setupProxy(ctx, src, controlPlane, proxyOpts...)
 		if err != nil {
 			return fmt.Errorf("error setting up proxy: %w", err)
 		}
@@ -394,8 +489,8 @@ func setupRegistryReporter(ctx context.Context, tracerProvider oteltrace.TracerP
 	return nil
 }
 
-func setupProxy(ctx context.Context, src config.Source, controlPlane *controlplane.Server) (*proxy.Proxy, error) {
-	svc, err := proxy.New(ctx, src.GetConfig())
+func setupProxy(ctx context.Context, src config.Source, controlPlane *controlplane.Server, opts ...proxy.Option) (*proxy.Proxy, error) {
+	svc, err := proxy.New(ctx, src.GetConfig(), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("error creating proxy service: %w", err)
 	}
@@ -409,6 +504,20 @@ func setupProxy(ctx context.Context, src config.Source, controlPlane *controlpla
 	svc.OnConfigChange(ctx, src.GetConfig())
 
 	return svc, nil
+}
+
+func redactDSN(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<invalid-dsn>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	if u.Scheme == "" {
+		return raw
+	}
+	return u.String()
 }
 
 func (p *Pomerium) updateTraceClient(ctx context.Context, cfg *config.Config) {

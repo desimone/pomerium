@@ -33,6 +33,7 @@ const (
 	// Field names within the route context metadata struct.
 	FieldRouteID      = "route_id"
 	FieldUserID       = "user_id"
+	FieldSessionID    = "session_id"
 	FieldIsMCP        = "is_mcp"
 	FieldUpstreamHost = "upstream_host"
 )
@@ -46,6 +47,7 @@ type Callback func(ctx context.Context, routeCtx *RouteContext, headers *ext_pro
 type RouteContext struct {
 	RouteID      string
 	UserID       string
+	SessionID    string
 	IsMCP        bool
 	UpstreamHost string // Actual upstream hostname from the route's To config
 }
@@ -236,6 +238,7 @@ func (s *Server) extractRouteContext(metadata *envoy_config_core_v3.Metadata) *R
 	return &RouteContext{
 		RouteID:      fields[FieldRouteID].GetStringValue(),
 		UserID:       fields[FieldUserID].GetStringValue(),
+		SessionID:    fields[FieldSessionID].GetStringValue(),
 		IsMCP:        fields[FieldIsMCP].GetBoolValue(),
 		UpstreamHost: fields[FieldUpstreamHost].GetStringValue(),
 	}

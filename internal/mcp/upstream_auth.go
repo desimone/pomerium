@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/mcp/extproc"
 	oauth21proto "github.com/pomerium/pomerium/internal/oauth21/gen"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/grpc"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/telemetry/trace"
@@ -91,6 +91,8 @@ type UpstreamAuthHandler struct {
 	tracerProvider         oteltrace.TracerProvider
 	outboundGRPCConnection grpc.CachedOutboundGRPClientConn
 	dataBrokerClient       atomic.Pointer[databroker.DataBrokerServiceClient]
+	stateStorage           *StateCASStorage
+	grantCoord             *mcpGrantCoordinator
 }
 
 // UpstreamAuthHandlerOption configures an UpstreamAuthHandler.
@@ -100,6 +102,19 @@ type UpstreamAuthHandlerOption func(*UpstreamAuthHandler)
 func WithStorage(storage HandlerStorage) UpstreamAuthHandlerOption {
 	return func(h *UpstreamAuthHandler) {
 		h.storage = storage
+	}
+}
+
+// WithUpstreamGrantStore wires statecas.Store and RevocationList into ext_proc's
+// upstream auth handler so all upstream token reads, refreshes, and pending
+// OAuth callbacks run through statecas with zero DataBroker calls.
+func WithUpstreamGrantStore(store statecas.Store, revocations *statecas.RevocationList, replicaID string) UpstreamAuthHandlerOption {
+	return func(h *UpstreamAuthHandler) {
+		if store != nil {
+			h.stateStorage = NewStateCASStorage(store, revocations, replicaID, nil, h.httpClient)
+			h.storage = h.stateStorage
+			h.grantCoord = h.stateStorage.GrantCoordinator()
+		}
 	}
 }
 
@@ -122,8 +137,10 @@ func NewUpstreamAuthHandler(
 	if h.storage == nil {
 		h.storage = NewStorage(h) // the handler resolves its own client per use
 	}
-	if err := h.updateDataBrokerClient(ctx, cfg); err != nil {
-		return nil, err
+	if h.stateStorage == nil && !cfg.Options.LegacyDataBrokerDisabled() {
+		if err := h.updateDataBrokerClient(ctx, cfg); err != nil {
+			return nil, err
+		}
 	}
 	h.hosts = NewHostInfo(cfg)
 	h.asMetadataDomainMatcher.Store(NewDomainMatcher(cfg.Options.GetMCPAllowedAsMetadataDomains()))
@@ -143,8 +160,10 @@ func (h *UpstreamAuthHandler) OnConfigChange(ctx context.Context, cfg *config.Co
 	// change. An invalid shared key fails before the cached connection is
 	// touched; a failed re-dial leaves the cache empty, so the next change
 	// dials afresh.
-	if err := h.updateDataBrokerClient(ctx, cfg); err != nil {
-		log.Ctx(ctx).Error().Err(err).Msg("mcp_upstream_auth: error updating databroker client")
+	if h.stateStorage == nil && !cfg.Options.LegacyDataBrokerDisabled() {
+		if err := h.updateDataBrokerClient(ctx, cfg); err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("mcp_upstream_auth: error updating databroker client")
+		}
 	}
 	h.hosts.OnConfigChange(cfg)
 	h.asMetadataDomainMatcher.Store(NewDomainMatcher(cfg.Options.GetMCPAllowedAsMetadataDomains()))
@@ -199,6 +218,22 @@ func (h *UpstreamAuthHandler) GetUpstreamToken(
 			Msg("mcp_upstream_auth: no user ID in route context, skipping token injection")
 		return "", nil
 	}
+	if h.grantCoord != nil {
+		token, err := h.grantCoord.ResolveToken(
+			ctx, userID, routeCtx.RouteID, info.UpstreamURL, info.ConfigClientSecret(), false,
+		)
+		if errors.Is(err, errUpstreamTokenCleared) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if token == nil {
+			return "", nil
+		}
+		return token.AccessToken, nil
+	}
+
 	token, err := h.storage.GetUpstreamMCPToken(ctx, userID, routeCtx.RouteID, info.UpstreamURL)
 	if err != nil {
 		if isNotFound(err) {
@@ -537,31 +572,11 @@ func doRefreshUpstreamMCPToken(
 	token *oauth21proto.UpstreamMCPToken,
 	configClientSecret string,
 ) (*oauth21proto.UpstreamMCPToken, error) {
-	// Use ResourceParam for the RFC 8707 resource indicator.
-	// Falls back to UpstreamServer for tokens stored before ResourceParam was added.
-	resourceParam := token.GetResourceParam()
-	if resourceParam == "" {
-		resourceParam = token.UpstreamServer
-	}
-	data := url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {token.RefreshToken},
-		"client_id":     {token.ClientId},
-	}
-	if configClientSecret != "" {
-		data.Set("client_secret", configClientSecret)
-	}
-	if resourceParam != "" {
-		data.Set("resource", resourceParam)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, token.TokenEndpoint, strings.NewReader(data.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("creating refresh request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	tokenResp, err := exchangeToken(httpClient, req)
+	tokenResp, err := postUpstreamRefreshToken(
+		ctx, httpClient,
+		token.TokenEndpoint, token.ClientId, configClientSecret,
+		token.GetResourceParam(), token.UpstreamServer, token.RefreshToken,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("token refresh: %w", err)
 	}

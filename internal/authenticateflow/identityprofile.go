@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -162,4 +163,13 @@ func populateSessionFromProfile(s *session.Session, p *identitypb.Profile, h *se
 		s.Claims = make(map[string]*structpb.ListValue)
 	}
 	maps.Copy(s.Claims, identity.Claims(claims).Flatten().ToPB())
+
+	// The profile does not say where a claim came from, and an older proxy rejects
+	// a profile with a new field. Claims not in the ID token came from user info.
+	var idTokenClaims identity.FlattenedClaims
+	_ = cryptutil.UnverifiedClaims(string(p.GetIdToken()), cryptutil.IDTokenAlgorithms, &idTokenClaims)
+	s.UserInfoClaimKeys = slices.DeleteFunc(slices.Sorted(maps.Keys(s.Claims)), func(key string) bool {
+		_, ok := idTokenClaims[key]
+		return ok
+	})
 }

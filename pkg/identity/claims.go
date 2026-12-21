@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	stdslices "slices"
 
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -17,11 +18,26 @@ import (
 type SessionClaims struct {
 	Claims
 	RawIDToken string
+	// UserInfoClaimKeys are the flattened keys of the claims that came from user info.
+	UserInfoClaimKeys []string
 }
 
 // SetRawIDToken sets the raw id token.
 func (claims *SessionClaims) SetRawIDToken(rawIDToken string) {
 	claims.RawIDToken = rawIDToken
+}
+
+// UnmarshalJSON adds the claims of one response. A provider decodes the ID token
+// first, if there is one, and user info after it.
+func (claims *SessionClaims) UnmarshalJSON(data []byte) error {
+	isIDToken := claims.RawIDToken != "" && claims.Claims == nil
+	if err := claims.Claims.UnmarshalJSON(data); err != nil || isIDToken {
+		return err
+	}
+	var userInfo FlattenedClaims
+	_ = json.Unmarshal(data, &userInfo)
+	claims.UserInfoClaimKeys = slices.Unique(append(claims.UserInfoClaimKeys, stdslices.Sorted(maps.Keys(userInfo))...))
+	return nil
 }
 
 // Claims are JWT claims.

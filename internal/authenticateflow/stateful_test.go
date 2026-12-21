@@ -529,6 +529,7 @@ func TestPersistSession(t *testing.T) {
 					RefreshToken: "refresh-token",
 					ExpiresAt:    &timestamppb.Timestamp{Seconds: 1721965190},
 				},
+				UserInfoCheckedAt: timestamppb.New(time.Unix(1721965100, 0)),
 			}, &s)
 
 			return &databroker.PutResponse{

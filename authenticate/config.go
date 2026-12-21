@@ -8,6 +8,7 @@ import (
 	"github.com/pomerium/pomerium/authenticate/events"
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/authenticateflow"
+	"github.com/pomerium/pomerium/internal/statecas"
 	identitypb "github.com/pomerium/pomerium/pkg/grpc/identity"
 	"github.com/pomerium/pomerium/pkg/identity"
 )
@@ -18,6 +19,9 @@ type authenticateConfig struct {
 	authEventFn         events.AuthEventFn
 
 	sshSignHandler authenticateflow.SSHSignInHandler
+	sessions       *statecas.SessionCache
+	revocations    *statecas.RevocationList
+	stateStore     statecas.Store
 }
 
 // An Option customizes the Authenticate config.
@@ -56,5 +60,23 @@ func WithProfileTrimFn(profileTrimFn func(*identitypb.Profile)) Option {
 func WithOnAuthenticationEventHook(fn events.AuthEventFn) Option {
 	return func(cfg *authenticateConfig) {
 		cfg.authEventFn = fn
+	}
+}
+
+func WithRevocations(revocations *statecas.RevocationList) Option {
+	return func(cfg *authenticateConfig) {
+		cfg.revocations = revocations
+	}
+}
+
+func WithSessionCache(c *statecas.SessionCache) Option {
+	return func(cfg *authenticateConfig) {
+		cfg.sessions = c
+	}
+}
+
+func WithStateStore(store statecas.Store) Option {
+	return func(cfg *authenticateConfig) {
+		cfg.stateStore = store
 	}
 }

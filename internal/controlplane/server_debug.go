@@ -39,9 +39,10 @@ type DataBrokerClientProvider interface {
 }
 
 type debugServer struct {
-	mux              atomic.Pointer[http.ServeMux]
-	databrokerClient atomic.Pointer[DataBrokerClientProvider]
-	channelZClient   channelzdebugui.ClientProvider
+	mux                      atomic.Pointer[http.ServeMux]
+	databrokerClient         atomic.Pointer[DataBrokerClientProvider]
+	channelZClient           channelzdebugui.ClientProvider
+	legacyDataBrokerDisabled atomic.Bool
 }
 
 func newDebugServer(cfg *config.Config, channelzProv channelzdebugui.ClientProvider) *debugServer {
@@ -61,6 +62,7 @@ func (srv *debugServer) SetDataBrokerClient(client DataBrokerClientProvider) {
 }
 
 func (srv *debugServer) Update(cfg *config.Config) {
+	srv.legacyDataBrokerDisabled.Store(cfg != nil && cfg.Options != nil && cfg.Options.LegacyDataBrokerDisabled())
 	mux := http.NewServeMux()
 
 	// only enable admin endpoints if the runtime flag is set
@@ -184,6 +186,10 @@ func (srv *debugServer) indexHandler() http.HandlerFunc {
 
 func (srv *debugServer) databrokerOptionsHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if srv.legacyDataBrokerDisabled.Load() {
+			http.Error(w, "legacy databroker is disabled; use 'pomerium inspect -o json' on inspect_socket_path", http.StatusNotImplemented)
+			return
+		}
 		clientPtr := srv.databrokerClient.Load()
 		if clientPtr == nil || *clientPtr == nil {
 			http.Error(w, "databroker client not available", http.StatusServiceUnavailable)
@@ -256,6 +262,10 @@ func (srv *debugServer) serveDatabrokerOptionsIndex(w http.ResponseWriter, r *ht
 
 func (srv *debugServer) databrokerHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if srv.legacyDataBrokerDisabled.Load() {
+			http.Error(w, "legacy databroker is disabled; use 'pomerium inspect -o json' on inspect_socket_path", http.StatusNotImplemented)
+			return
+		}
 		clientPtr := srv.databrokerClient.Load()
 		if clientPtr == nil || *clientPtr == nil {
 			http.Error(w, "databroker client not available", http.StatusServiceUnavailable)

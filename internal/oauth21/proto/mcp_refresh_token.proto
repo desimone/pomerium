@@ -45,4 +45,8 @@ message MCPRefreshToken {
 
   // Whether this refresh token has been revoked
   bool revoked = 9;
+
+  // Session that owns the upstream refresh token. While it exists, the
+  // identity manager renews the upstream token and this record does not.
+  string session_id = 10;
 }

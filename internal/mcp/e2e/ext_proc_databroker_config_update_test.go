@@ -2,8 +2,12 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,15 +19,14 @@ import (
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/mcp"
 	oauth21proto "github.com/pomerium/pomerium/internal/oauth21/gen"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/testenv"
 	"github.com/pomerium/pomerium/internal/testenv/scenarios"
 	"github.com/pomerium/pomerium/internal/testenv/snippets"
 	"github.com/pomerium/pomerium/internal/testenv/upstreams"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
-	configpb "github.com/pomerium/pomerium/pkg/grpc/config"
 	databrokerpb "github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/grpc/user"
-	"github.com/pomerium/pomerium/pkg/protoutil"
 )
 
 const (
@@ -33,30 +36,10 @@ const (
 	seededSAUserID      = "late-route-user@example.com"
 )
 
-// TestExtProcUsesUpdatedDatabrokerConfigForLateMCPRoute documents a bug where
-// the MCP ext_proc UpstreamAuthHandler does not pick up an MCP server route
-// added after startup via the databroker config sync path that Pomerium Zero
-// uses to deliver configuration.
-//
-// The handler wraps a *mcp.HostInfo whose map of hostname -> ServerHostInfo is
-// materialized once behind a sync.Once the first time it is queried and never
-// rebuilt. When a new route arrives via the databroker config syncer:
-//
-//   - xDS updates, so Envoy routes the new virtual host and ext_authz /
-//     ext_proc filters run on the request.
-//   - The ext_authz headers evaluator strips the Authorization header for
-//     MCP server routes (the policy carries MCP.Server).
-//   - ext_proc then calls UpstreamAuthHandler.GetUpstreamToken, which calls
-//     HostInfo.GetServerHostInfo(hostname). Because the host map was frozen at
-//     startup, this lookup returns (_, false), GetUpstreamToken returns empty,
-//     no Authorization header is injected, and the upstream sees no credentials.
-//
-// Eventually is used only to wait for xDS to propagate the late-delivered
-// route far enough that a request actually reaches the upstream. The RED
-// assertion about token injection is a direct equality check — when the bug
-// is fixed the test passes; on current main the upstream-side Authorization
-// assertion fails cleanly, rather than the whole test timing out.
-func TestExtProcUsesUpdatedDatabrokerConfigForLateMCPRoute(t *testing.T) {
+// TestExtProcUsesUpdatedConfigForLateMCPRoute verifies that the MCP ext_proc
+// UpstreamAuthHandler picks up an MCP server route added after startup through
+// a config file reload and injects the seeded upstream Bearer token.
+func TestExtProcUsesUpdatedConfigForLateMCPRoute(t *testing.T) {
 	env := testenv.New(t)
 
 	env.Add(testenv.ModifierFunc(func(_ context.Context, cfg *config.Config) {
@@ -80,34 +63,42 @@ func TestExtProcUsesUpdatedDatabrokerConfigForLateMCPRoute(t *testing.T) {
 
 	fromURL := env.SubdomainURL("mcp-late-route-test").Value()
 
-	// Push the MCP route through the same databroker config delivery path
-	// Pomerium Zero uses. env.NewDataBrokerServiceClient() keeps the transport
-	// identical to Zero's outbound gRPC connection (shared JWT auth against
-	// the outbound port).
-	pushMCPRouteViaDatabroker(t, env, seededRouteID, fromURL, upstreamURL)
+	// Write a YAML config file with the late-added MCP route, parse it via
+	// config.LoadOptionsFromConfig, and reload the running configuration.
+	effectiveRouteID := reloadMCPRouteFromConfigFile(t, env, seededRouteID, fromURL, upstreamURL)
 
 	ctx := env.Context()
-	dbClient := env.NewDataBrokerServiceClient()
-
 	sa := &user.ServiceAccount{Id: seededSAID, UserId: seededSAUserID}
-	_, err := user.PutServiceAccount(ctx, dbClient, sa)
-	require.NoError(t, err)
+	require.NoError(t, env.PutServiceAccount(ctx, sa))
 
 	saJWT, err := cryptutil.SignServiceAccount(
 		env.SharedSecret(), sa.Id, sa.UserId, time.Now(), null.Time{},
 	)
 	require.NoError(t, err)
 
-	// Seed the upstream MCP token under the same composite key ext_proc will
-	// derive from (user_id, route_id, upstream_server).
-	storage := mcp.NewStorage(databrokerpb.NewStaticClientGetter(dbClient))
-	require.NoError(t, storage.PutUpstreamMCPToken(ctx, &oauth21proto.UpstreamMCPToken{
+	upTok := &oauth21proto.UpstreamMCPToken{
 		UserId:         sa.UserId,
-		RouteId:        seededRouteID,
+		RouteId:        effectiveRouteID,
 		UpstreamServer: upstreamURL,
 		AccessToken:    seededUpstreamToken,
 		TokenType:      "Bearer",
-	}))
+	}
+	if dsn := env.StateStorageDSN(); dsn != "" {
+		st, oerr := statecas.Open(ctx, dsn, statecas.OpenOptions{EncryptionKey: env.SharedSecret()})
+		require.NoError(t, oerr)
+		defer st.Close()
+		rev := statecas.NewRevocationList(st, time.Second, time.Minute, true)
+		_, serr := rev.SyncOnce(ctx)
+		require.NoError(t, serr)
+		sessCache, cerr := statecas.NewSessionCache(ctx, rev)
+		require.NoError(t, cerr)
+		mcpStore := mcp.NewStateCASStorage(st, rev, "testenv", sessCache, nil)
+		require.NoError(t, mcpStore.PutUpstreamMCPToken(ctx, upTok))
+	} else {
+		dbClient := env.NewDataBrokerServiceClient()
+		storage := mcp.NewStorage(databrokerpb.NewStaticClientGetter(dbClient))
+		require.NoError(t, storage.PutUpstreamMCPToken(ctx, upTok))
+	}
 
 	httpClient := upstreams.NewHTTPClient(env.ServerCAs(), &upstreams.RequestOptions{})
 
@@ -127,8 +118,6 @@ func TestExtProcUsesUpdatedDatabrokerConfigForLateMCPRoute(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// Split into phases so a timeout tells you which stage broke: xDS/ext_authz
-	// (phase A) versus ext_proc HostInfo (phase B).
 	var lastStatus int
 	require.Eventuallyf(t, func() bool {
 		lastStatus = makeRequest()
@@ -157,9 +146,7 @@ func TestExtProcUsesUpdatedDatabrokerConfigForLateMCPRoute(t *testing.T) {
 }
 
 // startBareUpstream starts a minimal HTTP server on host:0 that writes the
-// observed Authorization header through receivedAuth. It deliberately bypasses
-// testenv's upstream/modifier path so the route only exists once we push it
-// through the databroker.
+// observed Authorization header through receivedAuth.
 func startBareUpstream(t *testing.T, host string, receivedAuth *atomic.Pointer[string]) net.Listener {
 	t.Helper()
 
@@ -190,44 +177,31 @@ func startBareUpstream(t *testing.T, host string, receivedAuth *atomic.Pointer[s
 	return listener
 }
 
-// pushMCPRouteViaDatabroker creates a databroker client using the environment's
-// outbound port + shared secret (the same transport Zero uses) and writes a
-// configpb.Config record containing a single MCP server route. The config
-// syncer inside the running pomerium process picks the record up and folds the
-// route into the live configuration, which propagates to Envoy via xDS.
-func pushMCPRouteViaDatabroker(t *testing.T, env testenv.Environment, routeID, fromURL, toURL string) {
+func reloadMCPRouteFromConfigFile(t *testing.T, env testenv.Environment, routeID, fromURL, toURL string) string {
 	t.Helper()
 
-	dbClient := env.NewDataBrokerServiceClient()
+	cfgPath := filepath.Join(t.TempDir(), "late-mcp-route.yaml")
+	yamlBody := fmt.Sprintf(`routes:
+  - id: %q
+    name: %q
+    from: %q
+    to: %q
+    allow_any_authenticated_user: true
+    mcp:
+      server: {}
+`, routeID, routeID, fromURL, toURL)
+	require.NoError(t, os.WriteFile(cfgPath, []byte(yamlBody), 0o600))
 
-	idPtr := routeID
-	namePtr := routeID
-	route := &configpb.Route{
-		Id:                        &idPtr,
-		Name:                      &namePtr,
-		From:                      fromURL,
-		To:                        []string{toURL},
-		AllowAnyAuthenticatedUser: true,
-		Mcp: &configpb.MCP{
-			Mode: &configpb.MCP_Server{
-				Server: &configpb.MCPServer{},
-			},
-		},
-	}
-	data := protoutil.NewAny(&configpb.Config{
-		Name:   "late-mcp-route-config",
-		Routes: []*configpb.Route{route},
-	})
+	opts, err := config.LoadOptionsFromConfig(cfgPath)
+	require.NoError(t, err)
+	policies := slices.Collect(opts.GetAllPolicies())
+	require.Len(t, policies, 1)
 
-	ctx, cancel := context.WithTimeout(env.Context(), 10*time.Second)
-	defer cancel()
-
-	_, err := dbClient.Put(ctx, &databrokerpb.PutRequest{
-		Records: []*databrokerpb.Record{{
-			Id:   "late-mcp-route-config",
-			Type: data.TypeUrl,
-			Data: data,
-		}},
-	})
-	require.NoError(t, err, "failed to push MCP route config via databroker")
+	latePolicy := *policies[0]
+	env.ReloadConfig(testenv.ModifierFunc(func(_ context.Context, cfg *config.Config) {
+		cfg.Options.Policies = append(cfg.Options.Policies, latePolicy)
+	}))
+	id, err := latePolicy.RouteID()
+	require.NoError(t, err)
+	return id
 }

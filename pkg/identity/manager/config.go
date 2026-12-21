@@ -38,7 +38,7 @@ func newConfig(options ...Option) *config {
 	cfg := new(config)
 	WithGetAuthenticator(func(_ context.Context, _ string) (identity.Authenticator, error) {
 		return nil, fmt.Errorf("authenticator not configured")
-	})
+	})(cfg)
 	WithSessionRefreshGracePeriod(defaultSessionRefreshGracePeriod)(cfg)
 	WithSessionRefreshCoolOffDuration(defaultSessionRefreshCoolOffDuration)(cfg)
 	WithNow(time.Now)(cfg)

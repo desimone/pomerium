@@ -41,6 +41,7 @@ import (
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/mcp"
 	"github.com/pomerium/pomerium/internal/mcp/extproc"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/urlutil"
 	"github.com/pomerium/pomerium/internal/version"
 	"github.com/pomerium/pomerium/pkg/endpoints"
@@ -60,6 +61,9 @@ type Options struct {
 	startTime       time.Time
 	extProcHandler  extproc.UpstreamRequestHandler
 	extProcCallback extproc.Callback
+	stateStore      statecas.Store
+	revocations     *statecas.RevocationList
+	replicaID       string
 }
 
 func (o *Options) Apply(opts ...Option) {
@@ -91,6 +95,16 @@ func WithExtProcHandler(handler extproc.UpstreamRequestHandler) Option {
 func WithExtProcCallback(cb extproc.Callback) Option {
 	return func(o *Options) {
 		o.extProcCallback = cb
+	}
+}
+
+// WithStateStore wires statecas.Store and RevocationList into controlplane's
+// readiness probe and MCP ext_proc upstream auth handler.
+func WithStateStore(store statecas.Store, revocations *statecas.RevocationList, replicaID string) Option {
+	return func(o *Options) {
+		o.stateStore = store
+		o.revocations = revocations
+		o.replicaID = replicaID
 	}
 }
 
@@ -143,6 +157,7 @@ type Server struct {
 	channelZCleanup        func()
 
 	extraHealthChecks []health.Checker
+	dbGuard           *legacyDataBrokerGuard
 
 	options *Options
 }
@@ -173,6 +188,7 @@ func NewServer(
 		haveSetCapacity: map[string]bool{},
 		updateConfig:    make(chan *config.Config, 1),
 		healthMetrics:   metrics,
+		dbGuard:         newLegacyDataBrokerGuard(cfg.Options.LegacyDataBrokerDisabled()),
 		options:         options,
 
 		outboundGRPCConnection: pom_grpc.CachedOutboundGRPClientConn{Name: "controlplane"},
@@ -225,12 +241,15 @@ func NewServer(
 			log.UnaryServerInterceptor(log.Ctx(ctx)),
 			requestid.UnaryServerInterceptor(),
 			ui,
+			srv.dbGuard.unaryInterceptor(),
 		),
 		grpc.ChainStreamInterceptor(
 			log.StreamServerInterceptor(log.Ctx(ctx)),
 			requestid.StreamServerInterceptor(),
 			si,
+			srv.dbGuard.streamInterceptor(),
 		),
+		grpc.UnknownServiceHandler(srv.dbGuard.unknownServiceHandler()),
 	)
 	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagDebugAdminEndpoints) {
 		cleanup, _ := admin.Register(srv.GRPCServer)
@@ -248,7 +267,11 @@ func NewServer(
 	extProcHandler := options.extProcHandler
 	if extProcHandler == nil {
 		// pkg/cmd/pomerium makes http.DefaultClient trust the CAs of the current config
-		srv.mcpExtProcHandler, err = mcp.NewUpstreamAuthHandler(ctx, cfg, http.DefaultClient)
+		var mcpOpts []mcp.UpstreamAuthHandlerOption
+		if options.stateStore != nil {
+			mcpOpts = append(mcpOpts, mcp.WithUpstreamGrantStore(options.stateStore, options.revocations, options.replicaID))
+		}
+		srv.mcpExtProcHandler, err = mcp.NewUpstreamAuthHandler(ctx, cfg, http.DefaultClient, mcpOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("mcp upstream auth handler: %w", err)
 		}
@@ -322,6 +345,10 @@ func NewServer(
 		w.WriteHeader(http.StatusNotFound)
 	})
 	srv.HealthCheckRouter.Path(endpoints.PathReadyz).HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if options.revocations != nil && !options.revocations.Ready() {
+			http.Error(w, "revocation state unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		p := srv.ProbeProvider.Load()
 		if p != nil {
 			http.HandlerFunc(p.ReadyProbe).ServeHTTP(w, r)
@@ -366,12 +393,14 @@ func (srv *Server) Run(ctx context.Context) error {
 	}()
 	eg, ctx := errgroup.WithContext(ctx)
 
-	handle := srv.EventsMgr.Register(func(evt events.Event) {
-		withGRPCBackoff(ctx, func() error {
-			return srv.storeEvent(ctx, evt)
+	if !srv.currentConfig.Load().Options.LegacyDataBrokerDisabled() {
+		handle := srv.EventsMgr.Register(func(evt events.Event) {
+			withGRPCBackoff(ctx, func() error {
+				return srv.storeEvent(ctx, evt)
+			})
 		})
-	})
-	defer srv.EventsMgr.Unregister(handle)
+		defer srv.EventsMgr.Unregister(handle)
+	}
 
 	// start the gRPC server
 	eg.Go(func() error {
@@ -575,7 +604,7 @@ func (srv *Server) getExpectedHealthChecks(cfg *config.Config) (ret []health.Che
 	if config.IsAuthorize(services) {
 		ret = append(ret, health.AuthorizationService)
 	}
-	if config.IsDataBroker(services) {
+	if config.IsDataBroker(services) && !cfg.Options.LegacyDataBrokerDisabled() {
 		ret = append(
 			ret,
 			health.StorageBackend,
@@ -623,6 +652,14 @@ func (srv *Server) SyncHealth(in *healthpb.HealthStreamRequest, remote grpc.Serv
 		return status.Error(codes.Unavailable, "health streaming server not yet available")
 	}
 	return p.SyncHealth(in, remote)
+}
+
+// LegacyDataBrokerGuardStatus returns the live legacy DataBroker guard status.
+func (srv *Server) LegacyDataBrokerGuardStatus() LegacyDataBrokerGuardStatus {
+	if srv == nil || srv.dbGuard == nil {
+		return LegacyDataBrokerGuardStatus{}
+	}
+	return srv.dbGuard.snapshot(srv.GRPCServer)
 }
 
 func (srv *Server) RegisterAdditionalExpectedChecks(ctx context.Context, cfg *config.Config, checkers ...health.Checker) {

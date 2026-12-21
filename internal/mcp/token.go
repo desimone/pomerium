@@ -100,11 +100,15 @@ func (srv *Handler) CreateRefreshToken(sessionID string, clientID string, expire
 
 // DecryptRefreshToken decrypts and validates a refresh token.
 func (srv *Handler) DecryptRefreshToken(refreshToken string, clientID string) (*opaquetoken.Payload, error) {
-	return opaquetoken.Open(opaquetoken.TypeRefresh, strings.TrimPrefix(refreshToken, refreshTokenPrefix), srv.cipher, clientID, time.Now())
+	return opaquetoken.Open(opaquetoken.TypeRefresh, strings.TrimPrefix(refreshToken, refreshTokenPrefix), srv.cipher, clientID, srv.nowTime())
 }
 
 // GetSessionAndVersionFromAccessToken is
 // AccessTokens.GetSessionAndVersionFromAccessToken with the Handler's cipher.
 func (srv *Handler) GetSessionAndVersionFromAccessToken(accessToken string) (string, uint64, error) {
-	return AccessTokens{cipher: srv.cipher}.GetSessionAndVersionFromAccessToken(accessToken)
+	payload, err := opaquetoken.Open(opaquetoken.TypeAccess, strings.TrimPrefix(accessToken, accessTokenPrefix), srv.cipher, "", srv.nowTime())
+	if err != nil {
+		return "", 0, err
+	}
+	return payload.GetId(), payload.GetRecordVersion(), nil
 }

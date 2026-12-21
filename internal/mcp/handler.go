@@ -13,9 +13,11 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/pomerium/pomerium/config"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/endpoints"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/identity"
+	"github.com/pomerium/pomerium/pkg/identity/manager"
 )
 
 const (
@@ -56,6 +58,21 @@ type Handler struct {
 	httpClient              *http.Client
 	asMetadataDomainMatcher *DomainMatcher
 	dcrEnabled              bool
+
+	stateStore   statecas.Store
+	revocations  *statecas.RevocationList
+	replicaID    string
+	sessions     *statecas.SessionCache
+	stateStorage *StateCASStorage
+	grantCoord   *mcpGrantCoordinator
+	now          func() time.Time
+}
+
+func (h *Handler) nowTime() time.Time {
+	if h != nil && h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 // HandlerOption is a functional option for configuring a Handler.
@@ -83,6 +100,36 @@ func WithSessionExpiry(d time.Duration) HandlerOption {
 	return func(h *Handler) {
 		h.sessionExpiry = d
 	}
+}
+
+// WithGrantStore wires statecas.Store, RevocationList, and SessionCache into
+// the MCP handler so downstream auth requests, consent, refresh token families,
+// and upstream delegated grants all run through statecas with zero DataBroker calls.
+func WithGrantStore(store statecas.Store, revocations *statecas.RevocationList, replicaID string, sessions *statecas.SessionCache) HandlerOption {
+	return func(h *Handler) {
+		if store != nil {
+			h.stateStore = store
+			h.revocations = revocations
+			h.replicaID = replicaID
+			h.sessions = sessions
+			h.stateStorage = NewStateCASStorage(store, revocations, replicaID, sessions, h.httpClient)
+			h.storage = h.stateStorage
+			h.grantCoord = h.stateStorage.GrantCoordinator()
+		}
+	}
+}
+
+func (h *Handler) newSessionRefresher() *manager.SessionRefresher {
+	if h.stateStore == nil || h.getAuthenticator == nil {
+		return nil
+	}
+	return manager.NewSessionRefresher(
+		h.stateStore,
+		h.replicaID,
+		h.revocations,
+		manager.WithGetAuthenticator(h.getAuthenticator),
+		manager.WithNow(h.nowTime),
+	)
 }
 
 // SetClientMetadataFetcher replaces the client metadata fetcher.
@@ -160,7 +207,11 @@ func (h *Handler) HandlerFunc() http.HandlerFunc {
 	r.Path(path.Join(h.prefix, authorizationEndpoint)).Methods(http.MethodPost).HandlerFunc(h.AuthorizeConsent)
 	r.Path(path.Join(h.prefix, clientOAuthCallbackEndpoint)).Methods(http.MethodGet).HandlerFunc(h.ClientOAuthCallback)
 	r.Path(path.Join(h.prefix, clientMetadataEndpoint)).Methods(http.MethodGet).HandlerFunc(h.ClientIDMetadata)
-	r.Path(path.Join(h.prefix, tokenEndpoint)).Methods(http.MethodPost).HandlerFunc(h.Token)
+	tokenHandler := h.Token
+	if h.stateStorage != nil {
+		tokenHandler = h.tokenStateCAS
+	}
+	r.Path(path.Join(h.prefix, tokenEndpoint)).Methods(http.MethodPost).HandlerFunc(tokenHandler)
 	r.Path(path.Join(h.prefix, listRoutesEndpoint)).Methods(http.MethodGet).HandlerFunc(h.ListRoutes)
 	r.Path(path.Join(h.prefix, connectEndpoint)).Methods(http.MethodGet).HandlerFunc(h.ConnectGet)
 	r.Path(path.Join(h.prefix, disconnectEndpoint)).Methods(http.MethodPost).HandlerFunc(h.DisconnectRoutes)

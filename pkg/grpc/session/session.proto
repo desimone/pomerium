@@ -47,6 +47,11 @@ message Session {
   string                                 idp_id             = 20;
 
   optional string impersonate_session_id = 15;
+
+  // Flattened keys supplied by UserInfo, replaced together on its next response.
+  repeated string user_info_claim_keys = 21;
+  // When Core started the last user info request that the provider answered.
+  google.protobuf.Timestamp user_info_checked_at = 22;
 }
 
 enum SessionBindingRequestState {

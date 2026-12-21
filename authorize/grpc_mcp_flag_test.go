@@ -25,15 +25,14 @@ func TestMCPRuntimeFlagOffDoesNotSkipToolCallInspection(t *testing.T) {
 	t.Parallel()
 
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(&config.Options{
+	a.state.Store(&authorizeState{cfg: config.New(&config.Options{
 		RuntimeFlags: config.RuntimeFlags{config.RuntimeFlagMCP: false},
 		Policies: []config.Policy{{
 			ID:   "mcp",
 			From: "https://mcp.example.com",
 			MCP:  &config.MCP{Server: &config.MCPServer{}},
 		}},
-	}))
-	a.state.Store(new(authorizeState))
+	})})
 
 	req, err := a.getEvaluatorRequestFromCheckRequest(t.Context(),
 		&envoy_service_auth_v3.CheckRequest{

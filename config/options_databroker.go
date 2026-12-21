@@ -77,7 +77,7 @@ func (o *DataBrokerOptions) ToProto(dst *configpb.Settings) {
 // Validate validates the databroker options.
 func (o *DataBrokerOptions) Validate() error {
 	switch o.StorageType {
-	case StorageInMemoryName, StorageFileName:
+	case StorageInMemoryName, StorageFileName, StorageNoneName:
 	case StoragePostgresName:
 		if o.StorageConnectionString == "" && o.StorageConnectionStringFile == "" {
 			return ErrMissingDataBrokerStorageConnectionString

@@ -9,6 +9,7 @@ import (
 
 	"github.com/rs/zerolog"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	googlegrpc "google.golang.org/grpc"
 
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
@@ -96,13 +97,16 @@ func (r *tsRouter) updateLocked() {
 		return
 	}
 
-	cc, err := r.databrokerConn.Get(r.runCtx, &grpc.OutboundOptions{
-		OutboundPort: r.cfg.OutboundPort,
-		SignedJWTKey: sharedKey,
-	})
-	if err != nil {
-		_ = op.Failure(fmt.Errorf("failed to get databroker client connection: %w", err))
-		return
+	var cc *googlegrpc.ClientConn
+	if r.tsRouterConfig.stateStore == nil {
+		cc, err = r.databrokerConn.Get(r.runCtx, &grpc.OutboundOptions{
+			OutboundPort: r.cfg.OutboundPort,
+			SignedJWTKey: sharedKey,
+		})
+		if err != nil {
+			_ = op.Failure(fmt.Errorf("failed to get databroker client connection: %w", err))
+			return
+		}
 	}
 
 	newListeners := map[string]*tsListener{}

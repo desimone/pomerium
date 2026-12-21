@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 
 	"golang.org/x/oauth2"
 
@@ -37,7 +38,8 @@ var ErrMissingRefreshToken = errors.New("identity/oidc: missing refresh token")
 // ErrMissingAccessToken is returned when no access token was found.
 var ErrMissingAccessToken = errors.New("identity/oidc: missing access token")
 
-// IsTemporaryError returns whether not errors returned by IDPs are temporary or permanent
+// IsTemporaryError reports whether err says nothing about the user, because the
+// provider could not be reached or could not answer.
 func IsTemporaryError(err error) bool {
 	if err == nil {
 		return false
@@ -45,12 +47,19 @@ func IsTemporaryError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return true
+	}
 	var hasTemporary interface{ Temporary() bool }
 	if errors.As(err, &hasTemporary) && hasTemporary.Temporary() {
 		return true
 	}
 	if re, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
-		return re.Response.StatusCode == http.StatusTooManyRequests || re.Response.StatusCode >= 500
+		return isTemporaryStatus(re.Response.StatusCode)
 	}
 	return false
+}
+
+func isTemporaryStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
 }

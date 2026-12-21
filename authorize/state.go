@@ -16,11 +16,14 @@ import (
 	"github.com/pomerium/pomerium/internal/authenticateflow"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/mcp"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/grpc"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
 	"github.com/pomerium/pomerium/pkg/grpc/session"
 	"github.com/pomerium/pomerium/pkg/grpc/user"
 	"github.com/pomerium/pomerium/pkg/grpcutil"
+	"github.com/pomerium/pomerium/pkg/identity"
+	"github.com/pomerium/pomerium/pkg/identity/manager"
 	"github.com/pomerium/pomerium/pkg/storage"
 )
 
@@ -29,6 +32,8 @@ type authenticateFlow interface {
 }
 
 type authorizeState struct {
+	cfg                        *config.Config
+	cfgChecksum                uint64
 	sharedKey                  []byte
 	evaluator                  *evaluator.Evaluator
 	dataBrokerClientConnection *googlegrpc.ClientConn
@@ -39,6 +44,8 @@ type authorizeState struct {
 	authenticateFlow           authenticateFlow
 	syncQueriers               map[string]storage.Querier
 	mcp                        *mcp.AccessTokens
+	sessionRefresher           *manager.SessionRefresher
+	userInfo                   *userInfoRefresher
 }
 
 func newAuthorizeStateFromConfig(
@@ -48,12 +55,19 @@ func newAuthorizeStateFromConfig(
 	cfg *config.Config,
 	store *store.Store,
 	outboundGrpcConn *grpc.CachedOutboundGRPClientConn,
+	stateStore statecas.Store,
+	replicaID string,
+	revocations *statecas.RevocationList,
+	sessions *statecas.SessionCache,
 ) (*authorizeState, error) {
 	if err := validateOptions(cfg.Options); err != nil {
 		return nil, fmt.Errorf("authorize: bad options: %w", err)
 	}
 
-	state := new(authorizeState)
+	state := &authorizeState{
+		cfg:         cfg,
+		cfgChecksum: cfg.Checksum(),
+	}
 
 	var err error
 	var previousEvaluator *evaluator.Evaluator
@@ -73,22 +87,24 @@ func newAuthorizeStateFromConfig(
 		return nil, err
 	}
 
-	cacheInvalidator := databroker.NewCacheInvalidator(storage.GlobalCache)
-	cc, err := outboundGrpcConn.Get(
-		ctx,
-		&grpc.OutboundOptions{
-			OutboundPort: cfg.OutboundPort,
-			SignedJWTKey: sharedKey,
-		},
-		googlegrpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider))),
-		googlegrpc.WithChainUnaryInterceptor(cacheInvalidator.UnaryClientInterceptor),
-		googlegrpc.WithChainStreamInterceptor(cacheInvalidator.StreamClientInterceptor),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("authorize: error creating databroker connection: %w", err)
+	if !cfg.Options.LegacyDataBrokerDisabled() {
+		cacheInvalidator := databroker.NewCacheInvalidator(storage.GlobalCache)
+		cc, err := outboundGrpcConn.Get(
+			ctx,
+			&grpc.OutboundOptions{
+				OutboundPort: cfg.OutboundPort,
+				SignedJWTKey: sharedKey,
+			},
+			googlegrpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider))),
+			googlegrpc.WithChainUnaryInterceptor(cacheInvalidator.UnaryClientInterceptor),
+			googlegrpc.WithChainStreamInterceptor(cacheInvalidator.StreamClientInterceptor),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("authorize: error creating databroker connection: %w", err)
+		}
+		state.dataBrokerClientConnection = cc
+		state.dataBrokerClient = databroker.NewDataBrokerServiceClient(cc)
 	}
-	state.dataBrokerClientConnection = cc
-	state.dataBrokerClient = databroker.NewDataBrokerServiceClient(cc)
 
 	var evaluatorOptions []evaluator.Option
 	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagMCP) {
@@ -118,21 +134,26 @@ func newAuthorizeStateFromConfig(
 	// policy change in this generation.
 	state.idpResolver = config.NewIdentityProviderResolverFromConfig(ctx, cfg, previousIDPResolver)
 
+	getIDPRecord := func(ctx context.Context, recordType, recordID string) (*databroker.Record, error) {
+		return storage.GetDataBrokerRecord(ctx, recordType, recordID, 0)
+	}
+	putIDPRecords := func(ctx context.Context, records []*databroker.Record) error {
+		res, err := state.dataBrokerClient.Put(ctx, &databroker.PutRequest{
+			Records: records,
+		})
+		if err != nil {
+			return err
+		}
+		storage.InvalidateCacheForDataBrokerRecords(ctx, res.Records...)
+		return nil
+	}
+	if sessions != nil {
+		getIDPRecord, putIDPRecords = sessions.IncomingIDPTokenCallbacks()
+	}
 	state.idpTokenSessionCreator = config.NewIncomingIDPTokenSessionCreator(
 		tracerProvider,
-		func(ctx context.Context, recordType, recordID string) (*databroker.Record, error) {
-			return storage.GetDataBrokerRecord(ctx, recordType, recordID, 0)
-		},
-		func(ctx context.Context, records []*databroker.Record) error {
-			res, err := state.dataBrokerClient.Put(ctx, &databroker.PutRequest{
-				Records: records,
-			})
-			if err != nil {
-				return err
-			}
-			storage.InvalidateCacheForDataBrokerRecords(ctx, res.Records...)
-			return nil
-		},
+		getIDPRecord,
+		putIDPRecords,
 		config.WithIdentityProviderResolver(state.idpResolver),
 	)
 
@@ -161,11 +182,40 @@ func newAuthorizeStateFromConfig(
 			state.syncQueriers = previousState.syncQueriers
 		}
 	}
-	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagAuthorizeUseSyncedData) {
+	if cfg.Options.IsRuntimeFlagSet(config.RuntimeFlagAuthorizeUseSyncedData) && !cfg.Options.LegacyDataBrokerDisabled() {
 		startSyncQueriersIfNotExist(ctx, state.dataBrokerClient, state.syncQueriers)
+	}
+	if stateStore != nil && cfg.Options.SupportsUserRefresh() {
+		opts := cfg.Options
+		state.sessionRefresher = manager.NewSessionRefresher(
+			stateStore,
+			replicaID,
+			revocations,
+			manager.WithGetAuthenticator(func(ctx context.Context, idpID string) (identity.Authenticator, error) {
+				return opts.GetAuthenticator(ctx, tracerProvider, idpID)
+			}),
+			manager.WithRefreshSessionAtIDTokenExpiration(manager.RefreshSessionAtIDTokenExpiration(
+				opts.IsRuntimeFlagSet(config.RuntimeFlagRefreshSessionAtIDTokenExpiration),
+			)),
+		)
+	}
+
+	state.userInfo = newUserInfoRefresher(state.dataBrokerClient, cfg.Options, tracerProvider)
+	if sessions != nil {
+		state.userInfo.useStateCAS(sessions)
 	}
 
 	return state, nil
+}
+
+type checkViewKey struct{}
+
+// Calls outside Check (e.g. SSH) have no pinned HTTP request view.
+func (a *Authorize) requestState(ctx context.Context) *authorizeState {
+	if st, ok := ctx.Value(checkViewKey{}).(*authorizeState); ok {
+		return st
+	}
+	return a.state.Load()
 }
 
 func clientConnHasChanged(previous, incoming *googlegrpc.ClientConn) bool {

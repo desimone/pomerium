@@ -353,10 +353,9 @@ func TestAuthorize_okResponse(t *testing.T) {
 		JWTClaimsHeaders: config.NewJWTClaimHeaders("email"),
 	}
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(opt))
-	a.state.Store(new(authorizeState))
-	a.store = store.New()
-	pe, err := newPolicyEvaluator(t.Context(), opt, a.store, nil)
+	a.state.Store(&authorizeState{cfg: config.New(opt)})
+
+	pe, err := newPolicyEvaluator(t.Context(), opt, store.New(), nil)
 	require.NoError(t, err)
 	a.state.Load().evaluator = pe
 
@@ -438,15 +437,14 @@ func TestAuthorize_deniedResponse(t *testing.T) {
 	t.Parallel()
 
 	a := &Authorize{}
-	a.currentConfig.Store(config.New(&config.Options{
+	a.state.Store(&authorizeState{cfg: config.New(&config.Options{
 		Policies: []config.Policy{{
 			From: "https://example.com",
 			SubPolicies: []config.SubPolicy{{
 				Rego: []string{"allow = true"},
 			}},
 		}},
-	}))
-	a.state.Store(new(authorizeState))
+	})})
 
 	t.Run("json", func(t *testing.T) {
 		t.Parallel()

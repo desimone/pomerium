@@ -20,6 +20,7 @@ type evaluatorConfig struct {
 	JWTClaimsHeaders                                  config.JWTClaimHeaders
 	JWTGroupsFilter                                   config.JWTGroupsFilter
 	DefaultJWTIssuerFormat                            nullable.Value[configpb.IssuerFormat]
+	PassIdentityHeaders                               *bool
 	MCPAccessTokenProvider                            store.MCPAccessTokenProvider `hash:"-"`
 }
 
@@ -86,6 +87,13 @@ func WithSigningKey(signingKey []byte) Option {
 func WithAuthenticateURL(authenticateURL string) Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.AuthenticateURL = authenticateURL
+	}
+}
+
+// WithPassIdentityHeaders sets the global default pass_identity_headers flag.
+func WithPassIdentityHeaders(pass *bool) Option {
+	return func(cfg *evaluatorConfig) {
+		cfg.PassIdentityHeaders = pass
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	envoy_service_auth_v3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
@@ -25,6 +26,7 @@ import (
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/recording"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/internal/telemetry/metrics"
 	"github.com/pomerium/pomerium/pkg/cryptutil"
 	"github.com/pomerium/pomerium/pkg/grpc"
@@ -43,7 +45,6 @@ type Authorize struct {
 	logDuration metric.Int64Histogram
 
 	state            atomic.Pointer[authorizeState]
-	store            *store.Store
 	currentConfig    atomic.Pointer[config.Config]
 	extAuthzToken    atomic.Pointer[[]byte]
 	accessTracker    *AccessTracker
@@ -57,12 +58,27 @@ type Authorize struct {
 	outboundGrpcConn grpc.CachedOutboundGRPClientConn
 	*ratelimit.RateLimiter
 	recordingServer atomic.Pointer[recording.Server]
+
+	sessions    *statecas.SessionCache
+	revocations *statecas.RevocationList
+	stateStore  statecas.Store
+	devices     *statecas.DeviceStore
+	records     *statecas.RecordSnapshotStore
+	replicaID   string
+	reloadMu    sync.Mutex
+
+	routeObsMu   sync.RWMutex
+	lastRouteGen map[string]uint64
 }
 
 type options struct {
 	policyIndexerCtor func(ssh.SSHEvaluator) ssh.PolicyIndexer
 	cliController     ssh_cli.InternalCLIController
 	rls               envoy_service_ratelimit_v3.RateLimitServiceServer
+	sessions          *statecas.SessionCache
+	revocations       *statecas.RevocationList
+	stateStore        statecas.Store
+	replicaID         string
 }
 
 // Option configures the Authorize service.
@@ -88,6 +104,21 @@ func WithRateLimitServer(rls envoy_service_ratelimit_v3.RateLimitServiceServer) 
 	}
 }
 
+func WithRevocations(revocations *statecas.RevocationList) Option {
+	return func(o *options) { o.revocations = revocations }
+}
+
+func WithStateStore(st statecas.Store, replicaID string) Option {
+	return func(o *options) {
+		o.stateStore = st
+		o.replicaID = replicaID
+	}
+}
+
+func WithSessionCache(c *statecas.SessionCache) Option {
+	return func(o *options) { o.sessions = c }
+}
+
 // New validates and creates a new Authorize service from a set of config options.
 func New(ctx context.Context, cfg *config.Config, opts ...Option) (*Authorize, error) {
 	tracerProvider := trace.NewTracerProvider(ctx, "Authorize")
@@ -111,46 +142,79 @@ func New(ctx context.Context, cfg *config.Config, opts ...Option) (*Authorize, e
 			metric.WithDescription("Duration of authorize log execution."),
 			metric.WithUnit("ms")),
 
-		store:           store.New(),
 		tracerProvider:  tracerProvider,
 		tracer:          tracer,
 		recordingServer: atomic.Pointer[recording.Server]{},
 
 		outboundGrpcConn: grpc.CachedOutboundGRPClientConn{Name: "authorize"},
+		sessions:         o.sessions,
+		revocations:      o.revocations,
+		stateStore:       o.stateStore,
+		replicaID:        o.replicaID,
+		lastRouteGen:     map[string]uint64{},
 	}
-	a.currentConfig.Store(cfg)
+	if a.stateStore != nil {
+		a.devices = statecas.NewDeviceStore(a.stateStore, a.revocations)
+		a.records = statecas.NewRecordSnapshotStore(a.stateStore, a.revocations)
+	}
 	a.updateExtAuthzToken(cfg)
-	state, err := newAuthorizeStateFromConfig(ctx, nil, tracerProvider, cfg, a.store, &a.outboundGrpcConn)
+	state, err := newAuthorizeStateFromConfig(ctx, nil, tracerProvider, cfg, store.New(), &a.outboundGrpcConn, a.stateStore, a.replicaID, a.revocations, a.sessions)
 	if err != nil {
 		return nil, err
 	}
-	a.state.Store(state)
+	a.publish(state)
 	rls := ratelimit.NewRateLimiter(trace.NewTracerProvider(ctx, "RLS"), o.rls)
 	a.RateLimiter = rls
-	codeIssuer := code.NewIssuer(ctx, a)
-	a.accessRequestMgr = ssh.NewStreamAccessRequestManager(a)
-	a.accessTracker = NewAccessTracker(a, accessTrackerMaxSize, accessTrackerDebouncePeriod)
+	var codeIssuer code.Issuer
+	if !cfg.Options.LegacyDataBrokerDisabled() {
+		codeIssuer = code.NewIssuer(ctx, a)
+		a.accessRequestMgr = ssh.NewStreamAccessRequestManager(a)
+		a.accessTracker = NewAccessTracker(a, accessTrackerMaxSize, accessTrackerDebouncePeriod)
+	} else if a.stateStore != nil && a.sessions != nil {
+		codeIssuer = code.NewStateCASIssuer(ctx, a.stateStore)
+		a.accessRequestMgr = ssh.NewStateCASStreamAccessRequestManager(a.stateStore, a.sessions, a.replicaID)
+	}
 	a.policyIndexer = o.policyIndexerCtor(a)
+	sshAuthOpts := []ssh.Option{
+		ssh.WithMetricMeter(otel.Meter("ssh_auth_code")),
+		ssh.WithTracer(a.tracerProvider.Tracer(trace.PomeriumCoreTracer)),
+	}
+	if a.stateStore != nil && a.sessions != nil {
+		sshAuthOpts = append(sshAuthOpts,
+			ssh.WithSessionResolver(a.resolveSSHSessionStateCAS),
+			ssh.WithSessionDeleter(a.sessions.RevokeByID),
+		)
+	}
 	a.ssh = ssh.NewStreamManager(
 		ctx,
 		ssh.NewAuth(
 			a, &a.currentConfig, a.tracerProvider, codeIssuer, a.accessRequestMgr,
-			ssh.WithMetricMeter(otel.Meter("ssh_auth_code")),
-			ssh.WithTracer(a.tracerProvider.Tracer(trace.PomeriumCoreTracer)),
+			sshAuthOpts...,
 		),
 		a.policyIndexer,
 		a.accessRequestMgr,
 		o.cliController,
 		cfg,
 	)
+	if a.revocations != nil {
+		prev := a.revocations.OnChange
+		a.revocations.OnChange = func() {
+			if prev != nil {
+				prev()
+			}
+			a.ssh.TriggerReauth()
+		}
+	}
 	return a, nil
 }
 
 func (a *Authorize) RegisterGRPCServices(server *googlegrpc.Server, cfg *config.Config) {
 	envoy_service_auth_v3.RegisterAuthorizationServer(server, extAuthzTokenGate{a})
-	extensions_ssh.RegisterStreamManagementServer(server, a)
-	envoy_eds_v3.RegisterEndpointDiscoveryServiceServer(server, a.ssh)
-	extensions_event_sinks_grpc.RegisterHealthCheckEventSinkServer(server, a.ssh)
+	if a.ssh != nil {
+		extensions_ssh.RegisterStreamManagementServer(server, a)
+		envoy_eds_v3.RegisterEndpointDiscoveryServiceServer(server, a.ssh)
+		extensions_event_sinks_grpc.RegisterHealthCheckEventSinkServer(server, a.ssh)
+	}
 	if cfg.Options.SSHRLSEnabled {
 		envoy_service_ratelimit_v3.RegisterRateLimitServiceServer(server, a.RateLimiter)
 	}
@@ -165,19 +229,31 @@ func (a *Authorize) GetDataBrokerServiceClient() databroker.DataBrokerServiceCli
 func (a *Authorize) Run(ctx context.Context) error {
 	defer a.stopped()
 	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(func() error {
-		return a.ssh.Run(ctx)
-	})
-	eg.Go(func() error {
-		return a.policyIndexer.Run(ctx)
-	})
-	eg.Go(func() error {
-		return a.accessRequestMgr.Run(ctx)
-	})
-	eg.Go(func() error {
-		a.accessTracker.Run(ctx)
-		return nil
-	})
+	if a.ssh != nil {
+		eg.Go(func() error {
+			return a.ssh.Run(ctx)
+		})
+	}
+	if a.policyIndexer != nil {
+		eg.Go(func() error {
+			return a.policyIndexer.Run(ctx)
+		})
+	}
+	if a.accessRequestMgr != nil {
+		eg.Go(func() error {
+			return a.accessRequestMgr.Run(ctx)
+		})
+	}
+	if a.accessTracker != nil {
+		eg.Go(func() error {
+			a.accessTracker.Run(ctx)
+			return nil
+		})
+	}
+	if a.ssh == nil && a.policyIndexer == nil && a.accessRequestMgr == nil && a.accessTracker == nil {
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
 	return eg.Wait()
 }
 
@@ -187,6 +263,11 @@ func (a *Authorize) stopped() {
 	for _, q := range a.state.Load().syncQueriers {
 		q.Stop()
 	}
+}
+
+func (a *Authorize) publish(state *authorizeState) {
+	a.state.Store(state)
+	a.currentConfig.Store(state.cfg)
 }
 
 func validateOptions(o *config.Options) error {
@@ -261,19 +342,24 @@ func newPolicyEvaluator(
 		evaluator.WithJWTClaimsHeaders(opts.JWTClaimsHeaders),
 		evaluator.WithJWTGroupsFilter(opts.JWTGroupsFilter),
 		evaluator.WithDefaultJWTIssuerFormat(opts.JWTIssuerFormat),
+		evaluator.WithPassIdentityHeaders(opts.PassIdentityHeaders),
 	}, evaluatorOpts...)
 	return evaluator.New(ctx, store, previous, evaluatorOpts...)
 }
 
 // OnConfigChange updates internal structures based on config.Options
 func (a *Authorize) OnConfigChange(ctx context.Context, cfg *config.Config) {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
 	currentState := a.state.Load()
-	a.currentConfig.Store(cfg)
 	a.updateExtAuthzToken(cfg)
-	if newState, err := newAuthorizeStateFromConfig(ctx, currentState, a.tracerProvider, cfg, a.store, &a.outboundGrpcConn); err != nil {
+	newState, err := newAuthorizeStateFromConfig(ctx, currentState, a.tracerProvider, cfg, store.New(), &a.outboundGrpcConn, a.stateStore, a.replicaID, a.revocations, a.sessions)
+	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msg("authorize: error updating state")
-	} else {
-		a.state.Store(newState)
+		return
 	}
-	a.ssh.OnConfigChange(cfg)
+	a.publish(newState)
+	if a.ssh != nil {
+		a.ssh.OnConfigChange(cfg)
+	}
 }

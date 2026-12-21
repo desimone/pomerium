@@ -45,7 +45,7 @@ func (a *Authorize) logAuthorizeCheck(
 	hdrs := req.HTTP.Headers
 	impersonateDetails := a.getImpersonateDetails(ctx, s)
 
-	fields := a.currentConfig.Load().Options.GetAuthorizeLogFields()
+	fields := a.requestState(ctx).cfg.Options.GetAuthorizeLogFields()
 	for _, field := range fields {
 		evt = populateLogEvent(ctx, field, evt, req, s, u, impersonateDetails, res)
 	}

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/rs/zerolog"
 
+	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/log"
 	"github.com/pomerium/pomerium/internal/zero/controller"
 	"github.com/pomerium/pomerium/pkg/telemetry/trace"
@@ -16,11 +18,34 @@ import (
 
 // Run runs the pomerium zero command.
 func Run(ctx context.Context, configFile string) error {
+	if err := refuseNewStateStoreInZero(configFile); err != nil {
+		return err
+	}
 	return RunWithToken(ctx, getToken(configFile))
+}
+
+func refuseNewStateStoreInZero(configFile string) error {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("DATABROKER_STORAGE_TYPE")), config.StorageNoneName) ||
+		strings.TrimSpace(os.Getenv("STATE_STORAGE_DSN")) != "" {
+		return errors.New("zero: databroker_storage_type=none and state_storage_dsn are not supported in Pomerium Zero managed mode; keep Zero deployments on legacy DataBroker storage")
+	}
+	if configFile != "" {
+		opts, err := config.LoadOptionsFromConfig(configFile)
+		if err != nil {
+			return fmt.Errorf("zero: invalid configuration file %s: %w", configFile, err)
+		}
+		if opts.LegacyDataBrokerDisabled() || strings.TrimSpace(opts.StateStorageDSN) != "" {
+			return errors.New("zero: databroker_storage_type=none and state_storage_dsn are not supported in Pomerium Zero managed mode; keep Zero deployments on legacy DataBroker storage")
+		}
+	}
+	return nil
 }
 
 // Run runs the pomerium zero command using the given cluster token.
 func RunWithToken(ctx context.Context, token string) error {
+	if err := refuseNewStateStoreInZero(""); err != nil {
+		return err
+	}
 	err := setupLogger()
 	if err != nil {
 		return fmt.Errorf("error setting up logger: %w", err)

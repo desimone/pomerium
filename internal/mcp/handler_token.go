@@ -294,6 +294,7 @@ func (srv *Handler) handleAuthorizationCodeToken(w http.ResponseWriter, r *http.
 		UserId:               session.UserId,
 		ClientId:             *tokenReq.ClientId,
 		IdpId:                session.IdpId,
+		SessionId:            session.Id,
 		UpstreamRefreshToken: session.GetOauthToken().GetRefreshToken(),
 		IssuedAt:             timestamppb.Now(),
 		ExpiresAt:            timestamppb.New(time.Now().Add(RefreshTokenTTL)),
@@ -555,14 +556,29 @@ func (srv *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Reque
 		Str("user-id", refreshTokenRecord.UserId).
 		Msg("mcp/token/refresh: validation passed, getting or recreating session")
 
-	// Try to get or recreate a valid session
-	newSession, newSessionRecordVersion, err := srv.getOrRecreateSession(ctx, refreshTokenRecord)
-	if err != nil {
-		log.Ctx(ctx).Error().Err(err).
-			Str("refresh-token-id", refreshTokenRecord.Id).
-			Msg("mcp/token/refresh: failed to get or recreate session")
-		oauth21.ErrorResponse(w, http.StatusBadRequest, oauth21.InvalidGrant)
-		return
+	// The provider accepts each refresh token once. While the session that owns
+	// it exists, the identity manager renews it, so reuse that session.
+	var newSession *session.Session
+	var newSessionRecordVersion uint64
+	if refreshTokenRecord.SessionId != "" {
+		newSession, newSessionRecordVersion, err = srv.storage.GetSession(ctx, refreshTokenRecord.SessionId)
+		if err != nil && status.Code(err) != codes.NotFound {
+			log.Ctx(ctx).Error().Err(err).
+				Str("session-id", refreshTokenRecord.SessionId).
+				Msg("mcp/token/refresh: failed to get owner session")
+			oauth21.ErrorResponse(w, http.StatusInternalServerError, oauth21.ServerError)
+			return
+		}
+	}
+	if newSession == nil || !newSession.ExpiresAt.AsTime().After(time.Now()) {
+		newSession, newSessionRecordVersion, err = srv.getOrRecreateSession(ctx, refreshTokenRecord)
+		if err != nil {
+			log.Ctx(ctx).Error().Err(err).
+				Str("refresh-token-id", refreshTokenRecord.Id).
+				Msg("mcp/token/refresh: failed to get or recreate session")
+			oauth21.ErrorResponse(w, http.StatusBadRequest, oauth21.InvalidGrant)
+			return
+		}
 	}
 
 	log.Ctx(ctx).Debug().
@@ -584,6 +600,7 @@ func (srv *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Reque
 		UserId:               refreshTokenRecord.UserId,
 		ClientId:             refreshTokenRecord.ClientId,
 		IdpId:                refreshTokenRecord.IdpId,
+		SessionId:            newSession.Id,
 		UpstreamRefreshToken: refreshTokenRecord.UpstreamRefreshToken,
 		IssuedAt:             timestamppb.Now(),
 		ExpiresAt:            timestamppb.New(time.Now().Add(RefreshTokenTTL)),
@@ -654,9 +671,6 @@ func (srv *Handler) getOrRecreateSession(
 		Str("idp-id", refreshTokenRecord.IdpId).
 		Bool("has-upstream-refresh-token", refreshTokenRecord.UpstreamRefreshToken != "").
 		Msg("mcp/session: recreating session from refresh token")
-
-	// For now, we need to create a new session since we don't track the original session ID
-	// The session will be created using the upstream refresh token
 
 	if refreshTokenRecord.UpstreamRefreshToken == "" {
 		log.Ctx(ctx).Error().Msg("mcp/session: no upstream refresh token available")

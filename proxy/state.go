@@ -11,6 +11,7 @@ import (
 
 	"github.com/pomerium/pomerium/config"
 	"github.com/pomerium/pomerium/internal/authenticateflow"
+	"github.com/pomerium/pomerium/internal/statecas"
 	"github.com/pomerium/pomerium/pkg/endpoints"
 	"github.com/pomerium/pomerium/pkg/grpc"
 	"github.com/pomerium/pomerium/pkg/grpc/databroker"
@@ -35,7 +36,7 @@ type proxyState struct {
 	idpResolver                         *config.IdentityProviderResolver
 }
 
-func newProxyStateFromConfig(ctx context.Context, previousState *proxyState, tracerProvider oteltrace.TracerProvider, cfg *config.Config, outboundGrpcConn *grpc.CachedOutboundGRPClientConn) (*proxyState, error) {
+func newProxyStateFromConfig(ctx context.Context, previousState *proxyState, tracerProvider oteltrace.TracerProvider, cfg *config.Config, outboundGrpcConn *grpc.CachedOutboundGRPClientConn, sessions *statecas.SessionCache) (*proxyState, error) {
 	err := ValidateOptions(cfg.Options)
 	if err != nil {
 		return nil, err
@@ -59,21 +60,23 @@ func newProxyStateFromConfig(ctx context.Context, previousState *proxyState, tra
 		return nil, err
 	}
 
-	cacheInvalidator := databroker.NewCacheInvalidator(storage.GlobalCache)
-	dataBrokerConn, err := outboundGrpcConn.Get(
-		ctx,
-		&grpc.OutboundOptions{
-			OutboundPort: cfg.OutboundPort,
-			SignedJWTKey: state.sharedKey,
-		},
-		googlegrpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider))),
-		googlegrpc.WithChainUnaryInterceptor(cacheInvalidator.UnaryClientInterceptor),
-		googlegrpc.WithChainStreamInterceptor(cacheInvalidator.StreamClientInterceptor),
-	)
-	if err != nil {
-		return nil, err
+	if !cfg.Options.LegacyDataBrokerDisabled() {
+		cacheInvalidator := databroker.NewCacheInvalidator(storage.GlobalCache)
+		dataBrokerConn, err := outboundGrpcConn.Get(
+			ctx,
+			&grpc.OutboundOptions{
+				OutboundPort: cfg.OutboundPort,
+				SignedJWTKey: state.sharedKey,
+			},
+			googlegrpc.WithStatsHandler(otelgrpc.NewClientHandler(otelgrpc.WithTracerProvider(tracerProvider))),
+			googlegrpc.WithChainUnaryInterceptor(cacheInvalidator.UnaryClientInterceptor),
+			googlegrpc.WithChainStreamInterceptor(cacheInvalidator.StreamClientInterceptor),
+		)
+		if err != nil {
+			return nil, err
+		}
+		state.dataBrokerClient = databroker.NewDataBrokerServiceClient(dataBrokerConn)
 	}
-	state.dataBrokerClient = databroker.NewDataBrokerServiceClient(dataBrokerConn)
 
 	state.programmaticRedirectDomainWhitelist = cfg.Options.ProgrammaticRedirectDomainWhitelist
 
@@ -97,21 +100,26 @@ func newProxyStateFromConfig(ctx context.Context, previousState *proxyState, tra
 	}
 	state.idpResolver = config.NewIdentityProviderResolverFromConfig(ctx, cfg, previousIDPResolver)
 
+	getIDPRecord := func(ctx context.Context, recordType, recordID string) (*databroker.Record, error) {
+		return storage.GetDataBrokerRecord(ctx, recordType, recordID, 0)
+	}
+	putIDPRecords := func(ctx context.Context, records []*databroker.Record) error {
+		_, err := state.dataBrokerClient.Put(ctx, &databroker.PutRequest{
+			Records: records,
+		})
+		if err != nil {
+			return err
+		}
+		storage.InvalidateCacheForDataBrokerRecords(ctx, records...)
+		return err
+	}
+	if sessions != nil {
+		getIDPRecord, putIDPRecords = sessions.IncomingIDPTokenCallbacks()
+	}
 	state.incomingIDPTokenSessionCreator = config.NewIncomingIDPTokenSessionCreator(
 		tracerProvider,
-		func(ctx context.Context, recordType, recordID string) (*databroker.Record, error) {
-			return storage.GetDataBrokerRecord(ctx, recordType, recordID, 0)
-		},
-		func(ctx context.Context, records []*databroker.Record) error {
-			_, err := state.dataBrokerClient.Put(ctx, &databroker.PutRequest{
-				Records: records,
-			})
-			if err != nil {
-				return err
-			}
-			storage.InvalidateCacheForDataBrokerRecords(ctx, records...)
-			return err
-		},
+		getIDPRecord,
+		putIDPRecords,
 		config.WithIdentityProviderResolver(state.idpResolver),
 	)
 

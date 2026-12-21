@@ -50,6 +50,8 @@ func (x *ServiceAccount) Validate() error {
 }
 
 // PopulateFromClaims sets the Name, Email, and Claims fields from a claims map.
+// Existing claims are replaced, so that a claim the identity provider no longer
+// returns is removed.
 func (x *User) PopulateFromClaims(claims map[string]any) {
 	if v, ok := claims["name"]; ok {
 		x.Name = fmt.Sprint(v)
@@ -57,7 +59,7 @@ func (x *User) PopulateFromClaims(claims map[string]any) {
 	if v, ok := claims["email"]; ok {
 		x.Email = fmt.Sprint(v)
 	}
-	x.AddClaims(identity.Claims(claims).Flatten())
+	x.Claims = identity.Claims(claims).Flatten().ToPB()
 }
 
 // AddClaims adds the flattened claims to the user.

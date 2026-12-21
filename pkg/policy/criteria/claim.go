@@ -12,16 +12,7 @@ var claimBody = ast.Body{
 		session := get_session(input.session.id)
 	`),
 	ast.MustParseExpr(`
-		session_claims := object.get(session, "claims", {})
-	`),
-	ast.MustParseExpr(`
-		user := get_user(session)
-	`),
-	ast.MustParseExpr(`
-		user_claims := object.get(user, "claims", {})
-	`),
-	ast.MustParseExpr(`
-		all_claims := object.union(session_claims, user_claims)
+		all_claims := get_claims(session)
 	`),
 	ast.MustParseExpr(`
 		values := object_get(all_claims, rule_path, [])
@@ -53,11 +44,23 @@ func (c claimCriterion) GenerateRule(subPath string, data parser.Value) (*ast.Ru
 	rule := NewCriterionSessionRule(c.g, c.Name(),
 		ReasonClaimOK, ReasonClaimUnauthorized,
 		body)
-	return rule, []*ast.Rule{
+	return rule, claimRules(), nil
+}
+
+func claimRules() []*ast.Rule {
+	return []*ast.Rule{
 		rules.GetSession(),
 		rules.GetUser(),
+		rules.MustParse(`
+get_claims(session) := object.get(session, "claims", {}) if {
+	object.get(session, "idp_id", "") != ""
+} else := object.union(session_claims, user_claims) if {
+	session_claims := object.get(session, "claims", {})
+	user_claims := object.get(get_user(session), "claims", {})
+}
+`),
 		rules.ObjectGet(),
-	}, nil
+	}
 }
 
 // Claim returns a Criterion on allowed IDP claims.

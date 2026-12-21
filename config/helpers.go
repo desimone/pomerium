@@ -23,6 +23,8 @@ const (
 	StorageInMemoryName = "memory"
 	// StorageFileName is the name of the file storage backend
 	StorageFileName = "file"
+	// StorageNoneName disables the legacy DataBroker storage backend (requires state_storage_dsn).
+	StorageNoneName = "none"
 )
 
 // IsAll checks to see if we should be running all services

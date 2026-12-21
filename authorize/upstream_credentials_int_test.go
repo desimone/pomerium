@@ -61,8 +61,7 @@ func TestUpstreamCredentials_PomeriumJWT(t *testing.T) {
 	snippets.WaitStartupComplete(env)
 
 	sa := &user.ServiceAccount{Id: "upstream-creds-sa", UserId: "user@example.com"}
-	_, err := user.PutServiceAccount(t.Context(), env.NewDataBrokerServiceClient(), sa)
-	require.NoError(t, err)
+	require.NoError(t, env.PutServiceAccount(t.Context(), sa))
 	jwt, err := cryptutil.SignServiceAccount(env.SharedSecret(), sa.Id, sa.UserId, time.Now(), null.Time{})
 	require.NoError(t, err)
 
@@ -108,8 +107,7 @@ func TestUpstreamCredentials_EmptySetRequestHeader(t *testing.T) {
 	snippets.WaitStartupComplete(env)
 
 	sa := &user.ServiceAccount{Id: "upstream-creds-sa", UserId: "user@example.com"}
-	_, err := user.PutServiceAccount(t.Context(), env.NewDataBrokerServiceClient(), sa)
-	require.NoError(t, err)
+	require.NoError(t, env.PutServiceAccount(t.Context(), sa))
 	jwt, err := cryptutil.SignServiceAccount(env.SharedSecret(), sa.Id, sa.UserId, time.Now(), null.Time{})
 	require.NoError(t, err)
 
